@@ -15,7 +15,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const STYLE_ID = "turbulab-workbench-styles-v44";
+const STYLE_ID = "turbulab-workbench-styles-v45";
 const THEME_STORAGE_KEY = "turbulab_workbench_theme";
 const THEME_EVENT_NAME = "turbulab:theme-change";
 const DISPLAY_TITLE = "TURBULAB 图像编辑工作台";
@@ -252,33 +252,154 @@ async function copyImageUrlToClipboard(url) {
 
 
 let turbulabWheelGuardInstalled = false;
+let turbulabSpacePanDown = false;
+
+function panComfyCanvasBy(dx, dy) {
+  const lgCanvas = app?.canvas;
+  const ds = lgCanvas?.ds;
+  if (!ds || !Array.isArray(ds.offset)) return false;
+  const scale = ds.scale || 1;
+  ds.offset[0] += dx / scale;
+  ds.offset[1] += dy / scale;
+  if (typeof ds.onredraw === "function") {
+    try { ds.onredraw(ds); } catch (_) {}
+  }
+  lgCanvas.setDirty?.(true, true);
+  return true;
+}
+
+function zoomComfyCanvasAt(clientX, clientY, deltaY) {
+  const lgCanvas = app?.canvas;
+  const ds = lgCanvas?.ds;
+  const canvasEl = lgCanvas?.canvas || app?.canvasEl || document.getElementById("graph-canvas");
+  if (!ds || !canvasEl) return false;
+  const rect = canvasEl.getBoundingClientRect();
+  const cx = clientX - rect.left;
+  const cy = clientY - rect.top;
+  const step = deltaY < 0 ? 1.1 : 1 / 1.1;
+  const minScale = ds.min_scale ?? 0.1;
+  const maxScale = ds.max_scale ?? 10;
+  const nextScale = Math.max(minScale, Math.min(maxScale, (ds.scale || 1) * step));
+  if (typeof ds.changeScale === "function") {
+    ds.changeScale(nextScale, [cx, cy]);
+  } else {
+    const prev = ds.scale || 1;
+    ds.scale = nextScale;
+    ds.offset[0] += cx / nextScale - cx / prev;
+    ds.offset[1] += cy / nextScale - cy / prev;
+  }
+  if (typeof ds.onredraw === "function") {
+    try { ds.onredraw(ds); } catch (_) {}
+  }
+  lgCanvas.setDirty?.(true, true);
+  return true;
+}
+
 function installTurbulabWheelGuard() {
   if (turbulabWheelGuardInstalled) return;
   turbulabWheelGuardInstalled = true;
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") {
+      const tag = (document.activeElement?.tagName || "").toUpperCase();
+      if (tag !== "TEXTAREA" && tag !== "INPUT") turbulabSpacePanDown = true;
+    }
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space") turbulabSpacePanDown = false;
+  });
+  window.addEventListener("blur", () => {
+    turbulabSpacePanDown = false;
+  });
+
+  // Capture-phase wheel: scroll overflowing prompt textarea, otherwise directly zoom ComfyUI canvas
   window.addEventListener(
     "wheel",
     (e) => {
-      if (e.ctrlKey || e.metaKey) return;
       const target = e.target;
       if (!target || typeof target.closest !== "function") return;
-      const ta = target.closest(".tb-textarea, .tbv-textarea");
-      if (!ta) return;
-      if (ta.scrollHeight <= ta.clientHeight + 1) return;
+      const studioEl = target.closest(".tb-studio, .tbv-studio");
+      if (!studioEl) return;
 
       let dy = e.deltaY;
       if (e.deltaMode === 1) dy *= 28;
-      else if (e.deltaMode === 2) dy *= ta.clientHeight;
+      else if (e.deltaMode === 2) dy *= 240;
 
-      const atTop = ta.scrollTop <= 0 && dy < 0;
-      const atBottom = ta.scrollTop + ta.clientHeight >= ta.scrollHeight - 1 && dy > 0;
-      e.preventDefault();
-      e.stopPropagation();
-      if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
-      if (!atTop && !atBottom) {
-        ta.scrollTop += dy;
+      const ta = target.closest(".tb-textarea, .tbv-textarea");
+      if (ta && !e.ctrlKey && !e.metaKey && ta.scrollHeight > ta.clientHeight + 1) {
+        const atTop = ta.scrollTop <= 0 && dy < 0;
+        const atBottom = ta.scrollTop + ta.clientHeight >= ta.scrollHeight - 1 && dy > 0;
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+        if (!atTop && !atBottom) {
+          ta.scrollTop += dy;
+        }
+        return;
+      }
+
+      // Everywhere else on the workbench card -> directly zoom ComfyUI canvas
+      if (zoomComfyCanvasAt(e.clientX, e.clientY, dy)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
       }
     },
     { capture: true, passive: false }
+  );
+
+  // Capture-phase middle-mouse (or Space + left-mouse) drag anywhere on the workbench -> 1:1 pan ComfyUI canvas
+  const startPan = (e) => {
+    const target = e.target;
+    if (!target || typeof target.closest !== "function") return;
+    const studioEl = target.closest(".tb-studio, .tbv-studio");
+    if (!studioEl) return;
+
+    const isMiddle = e.button === 1;
+    const isSpaceLeft = e.button === 0 && turbulabSpacePanDown;
+    if (!isMiddle && !isSpaceLeft) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+
+    let lastX = e.clientX;
+    let lastY = e.clientY;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = "grabbing";
+
+    const onMove = (ev) => {
+      const dx = ev.clientX - lastX;
+      const dy = ev.clientY - lastY;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
+      panComfyCanvasBy(dx, dy);
+    };
+    const onEnd = () => {
+      document.body.style.cursor = prevCursor;
+      window.removeEventListener("pointermove", onMove, true);
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+      window.removeEventListener("mousemove", onMove, true);
+      window.removeEventListener("mouseup", onEnd, true);
+    };
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onEnd, true);
+    window.addEventListener("pointercancel", onEnd, true);
+    window.addEventListener("mousemove", onMove, true);
+    window.addEventListener("mouseup", onEnd, true);
+  };
+
+  window.addEventListener("pointerdown", startPan, { capture: true });
+  // Prevent browser middle-click auto-scroll circle
+  window.addEventListener(
+    "mousedown",
+    (e) => {
+      if (e.button === 1 && e.target?.closest?.(".tb-studio, .tbv-studio")) {
+        e.preventDefault();
+      }
+    },
+    { capture: true }
   );
 }
 
