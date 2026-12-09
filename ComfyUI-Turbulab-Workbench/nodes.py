@@ -1,7 +1,7 @@
 """
-TURBULAB Workbench v3 — Single-Card All-in-One Studio for ComfyUI
+TURBULAB 图像编辑工作台 v3.2 — Single-Card All-in-One Image Editing Studio for ComfyUI
 Nodes:
-  1. TurbulabWorkbench         - Front pure-white studio card (6 images + prompt + T-slider + 1K/2K/4K + live comparer & save)
+  1. TurbulabWorkbench         - Front pure-white studio card (6 images + large scrollable prompt + compact T-slider + 1K/2K/4K + hover-follow live comparer & save)
                                  Outputs a single compact TURBULAB_PIPE bundle (zero top gap, invisible wire).
   2. TurbulabWorkbenchUnpack   - Backend unpacker (tucked in engine group) -> image_1..6, prompt, strength, resolution.
   3. TurbulabWorkbenchReceiver - Backend auto-saver (OUTPUT_NODE) -> saves PNG to output/ & pushes live result to Workbench UI.
@@ -53,6 +53,24 @@ def _resolve_resolution(tier) -> int:
     return RESOLUTION_MAP.get(str(tier or "2K").upper(), 2048)
 
 
+def _compute_state_signature(data: dict) -> str:
+    m = hashlib.sha256()
+    clean = {
+        "images": (data.get("images", []) if isinstance(data.get("images"), list) else [])[:6],
+        "prompt": str(data.get("prompt", "") or ""),
+        "strength": _clamp_unit(data.get("strength", 0.5)),
+        "res_tier": str(data.get("res_tier", "2K") or "2K").upper(),
+    }
+    m.update(json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    for item in clean["images"]:
+        if isinstance(item, dict) and item.get("enabled", True):
+            fname = item.get("name", "")
+            if fname and folder_paths.exists_annotated_filepath(fname):
+                p = folder_paths.get_annotated_filepath(fname)
+                m.update(str(os.path.getmtime(p)).encode("utf-8"))
+    return m.hexdigest()
+
+
 def _load_comfy_image(filename: str):
     if not filename or not isinstance(filename, str):
         return None
@@ -92,30 +110,17 @@ class TurbulabWorkbench:
 
     @classmethod
     def IS_CHANGED(cls, state_json: str):
-        m = hashlib.sha256()
         try:
             data = json.loads(state_json or "{}")
-            # Exclude last_result from hash so UI preview updates don't force re-runs
-            clean = {
-                "images": data.get("images", [])[:6],
-                "prompt": data.get("prompt", ""),
-                "strength": data.get("strength", 0.5),
-                "res_tier": data.get("res_tier", "2K"),
-            }
-            m.update(json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8"))
-            for item in clean["images"]:
-                if isinstance(item, dict) and item.get("enabled", True):
-                    fname = item.get("name", "")
-                    if fname and folder_paths.exists_annotated_filepath(fname):
-                        p = folder_paths.get_annotated_filepath(fname)
-                        m.update(str(os.path.getmtime(p)).encode("utf-8"))
+            return _compute_state_signature(data if isinstance(data, dict) else {})
         except Exception:
-            m.update((state_json or "").encode("utf-8"))
-        return m.hexdigest()
+            return hashlib.sha256((state_json or "").encode("utf-8")).hexdigest()
 
     def run(self, state_json: str):
         try:
             data = json.loads(state_json or "{}")
+            if not isinstance(data, dict):
+                data = {}
         except Exception:
             data = {}
 
@@ -137,6 +142,7 @@ class TurbulabWorkbench:
             "prompt": str(data.get("prompt", "") or ""),
             "strength": _clamp_unit(data.get("strength", 0.5)),
             "resolution": _resolve_resolution(data.get("res_tier", "2K")),
+            "pipe_hash": _compute_state_signature(data),
         }
         return (pipe,)
 
@@ -176,6 +182,12 @@ class TurbulabWorkbenchUnpack:
     )
     FUNCTION = "unpack"
     CATEGORY = "TURBULAB"
+
+    @classmethod
+    def IS_CHANGED(cls, pipe):
+        if isinstance(pipe, dict) and pipe.get("pipe_hash"):
+            return str(pipe["pipe_hash"])
+        return float("nan")
 
     def unpack(self, pipe):
         imgs = (pipe or {}).get("images", [None] * 6)
@@ -253,7 +265,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "TurbulabWorkbench": "TURBULAB 创作工作台",
+    "TurbulabWorkbench": "TURBULAB 图像编辑工作台",
     "TurbulabWorkbenchUnpack": "TURBULAB 工作台解包（后台）",
     "TurbulabWorkbenchReceiver": "TURBULAB 工作台回传与保存（后台）",
 }
