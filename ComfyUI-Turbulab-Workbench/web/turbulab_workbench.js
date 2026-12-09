@@ -15,7 +15,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const STYLE_ID = "turbulab-workbench-styles-v41";
+const STYLE_ID = "turbulab-workbench-styles-v44";
 const THEME_STORAGE_KEY = "turbulab_workbench_theme";
 const THEME_EVENT_NAME = "turbulab:theme-change";
 const DISPLAY_TITLE = "TURBULAB 图像编辑工作台";
@@ -248,6 +248,38 @@ async function copyImageUrlToClipboard(url) {
     return true;
   }
   throw new Error("Clipboard image API unavailable");
+}
+
+
+let turbulabWheelGuardInstalled = false;
+function installTurbulabWheelGuard() {
+  if (turbulabWheelGuardInstalled) return;
+  turbulabWheelGuardInstalled = true;
+  window.addEventListener(
+    "wheel",
+    (e) => {
+      if (e.ctrlKey || e.metaKey) return;
+      const target = e.target;
+      if (!target || typeof target.closest !== "function") return;
+      const ta = target.closest(".tb-textarea, .tbv-textarea");
+      if (!ta) return;
+      if (ta.scrollHeight <= ta.clientHeight + 1) return;
+
+      let dy = e.deltaY;
+      if (e.deltaMode === 1) dy *= 28;
+      else if (e.deltaMode === 2) dy *= ta.clientHeight;
+
+      const atTop = ta.scrollTop <= 0 && dy < 0;
+      const atBottom = ta.scrollTop + ta.clientHeight >= ta.scrollHeight - 1 && dy > 0;
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+      if (!atTop && !atBottom) {
+        ta.scrollTop += dy;
+      }
+    },
+    { capture: true, passive: false }
+  );
 }
 
 function injectStyles() {
@@ -1406,6 +1438,125 @@ function injectStyles() {
       z-index: 80;
       white-space: nowrap;
     }
+    
+    /* Full-Card Green Dashed Drop Overlay */
+    .tb-drop-overlay {
+      position: absolute;
+      inset: 8px;
+      border-radius: 16px;
+      border: 2px dashed var(--tb-accent);
+      background: rgba(8, 10, 8, 0.78);
+      backdrop-filter: blur(6px);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      opacity: 0;
+      pointer-events: none;
+      transform: scale(0.99);
+      transition: opacity 0.14s ease, transform 0.14s ease;
+      z-index: 90;
+    }
+    .tb-studio[data-theme="light"] .tb-drop-overlay {
+      background: rgba(244, 247, 240, 0.86);
+      border-color: #2f9e18;
+    }
+    .tb-drop-overlay.active {
+      opacity: 1;
+      transform: scale(1);
+    }
+    .tb-drop-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: 1.5px solid var(--tb-accent);
+      background: rgba(181, 242, 42, 0.12);
+      color: var(--tb-accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .tb-studio[data-theme="light"] .tb-drop-icon {
+      border-color: #2f9e18;
+      background: rgba(47, 158, 24, 0.12);
+      color: #2f9e18;
+    }
+    .tb-drop-icon svg {
+      width: 22px;
+      height: 22px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.8;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .tb-drop-title {
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--tb-accent);
+    }
+    .tb-studio[data-theme="light"] .tb-drop-title {
+      color: #1f7a0f;
+    }
+
+    .tb-drop-overlay.is-full {
+      border-color: #ff453a;
+      background: rgba(24, 8, 9, 0.82);
+    }
+    .tb-studio[data-theme="light"] .tb-drop-overlay.is-full {
+      border-color: #e03131;
+      background: rgba(255, 242, 242, 0.90);
+    }
+    .tb-drop-overlay.is-full .tb-drop-icon {
+      border-color: #ff453a;
+      background: rgba(255, 69, 58, 0.14);
+      color: #ff453a;
+    }
+    .tb-drop-overlay.is-full .tb-drop-title {
+      color: #ff453a;
+    }
+    .tb-studio[data-theme="light"] .tb-drop-overlay.is-full .tb-drop-title {
+      color: #c92a2a;
+    }
+
+    /* Per-slot direct drag-to-replace highlight */
+    .tb-slot.has-img.replace-over {
+      border: 2px dashed var(--tb-accent) !important;
+      box-shadow: 0 0 0 3px rgba(181, 242, 42, 0.22);
+    }
+    .tb-slot-replace-mask {
+      position: absolute;
+      inset: 0;
+      background: rgba(8, 10, 8, 0.76);
+      backdrop-filter: blur(4px);
+      color: var(--tb-accent);
+      font-size: 11px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 6px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.12s ease;
+      z-index: 8;
+    }
+    .tb-studio[data-theme="light"] .tb-slot-replace-mask {
+      background: rgba(244, 248, 240, 0.88);
+      color: #1f7a0f;
+    }
+    .tb-slot.has-img.replace-over .tb-slot-replace-mask {
+      opacity: 1;
+    }
+
+    .tb-drop-sub {
+      font-size: 11.5px;
+      color: var(--tb-text-sub);
+    }
+
     .tb-toast.show {
       opacity: 1;
       transform: translateX(-50%) translateY(0);
@@ -1440,6 +1591,100 @@ function buildInputImgUrl(name) {
   if (!name) return "";
   const params = new URLSearchParams({ filename: name, type: "input" });
   return api.apiURL(`/view?${params.toString()}`);
+}
+
+
+function extractImageUrlsFromDataTransfer(dt) {
+  if (!dt) return [];
+  const urls = [];
+  const seen = new Set();
+  const pushUrl = (raw) => {
+    if (!raw || typeof raw !== "string") return;
+    const cleaned = raw.trim().replace(/^["']|["']$/g, "");
+    if (!cleaned || cleaned.startsWith("#") || seen.has(cleaned)) return;
+    if (/^(https?:\/\/|\/|blob:|data:image\/)/i.test(cleaned)) {
+      seen.add(cleaned);
+      urls.push(cleaned);
+    }
+  };
+
+  const html = dt.getData("text/html") || "";
+  if (html) {
+    const imgRegex = /<img[^>]+src=["']([^"']+)["']/gi;
+    let m;
+    while ((m = imgRegex.exec(html)) !== null) {
+      pushUrl(m[1].replace(/&amp;/g, "&"));
+    }
+  }
+
+  const uriList = dt.getData("text/uri-list") || "";
+  if (uriList) {
+    for (const line of uriList.split(/\r?\n/)) {
+      pushUrl(line);
+    }
+  }
+
+  for (const mime of ["application/json", "text/plain"]) {
+    const raw = (dt.getData(mime) || "").trim();
+    if (!raw) continue;
+    if (raw.startsWith("{") || raw.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        for (const item of list) {
+          if (!item || typeof item !== "object") continue;
+          if (item.url) pushUrl(item.url);
+          if (item.preview_url) pushUrl(item.preview_url);
+          if (item.src) pushUrl(item.src);
+          if (item.filename) {
+            const params = new URLSearchParams({
+              filename: item.filename,
+              type: item.type || "output",
+            });
+            if (item.subfolder) params.set("subfolder", item.subfolder);
+            pushUrl(api.apiURL(`/view?${params.toString()}`));
+          }
+        }
+      } catch (_) {}
+    } else if (/^(https?:\/\/|\/api\/|\/view\?|blob:|data:image\/)/i.test(raw)) {
+      pushUrl(raw);
+    }
+  }
+
+  return urls;
+}
+
+async function fetchUrlAsImageFile(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`Fetch asset failed (${resp.status})`);
+  const blob = await resp.blob();
+  if (!blob.type.startsWith("image/") && !/\.(png|jpe?g|webp|bmp|gif)(\?|$)/i.test(url)) {
+    throw new Error("Dragged asset is not an image");
+  }
+  let fname = `asset_${Date.now()}.png`;
+  try {
+    const u = new URL(url, window.location.origin);
+    const qName = u.searchParams.get("filename");
+    if (qName) fname = qName.split("/").pop();
+    else {
+      const seg = u.pathname.split("/").filter(Boolean).pop();
+      if (seg && /\.(png|jpe?g|webp|bmp|gif)$/i.test(seg)) fname = seg;
+    }
+  } catch (_) {}
+  return new File([blob], fname, { type: blob.type || "image/png" });
+}
+
+function isLikelyImageDrag(dt) {
+  if (!dt) return false;
+  const types = Array.from(dt.types || []);
+  return types.some((t) =>
+    t === "Files" ||
+    t === "text/uri-list" ||
+    t === "text/html" ||
+    t === "application/json" ||
+    t.toLowerCase().includes("comfy") ||
+    t.toLowerCase().includes("asset")
+  );
 }
 
 async function uploadImageToComfy(file) {
@@ -1515,6 +1760,7 @@ function showContextMenu(x, y, theme, items) {
 }
 
 function mountWorkbenchUI(node) {
+  installTurbulabWheelGuard();
   injectStyles();
   registerResultListener();
   installImagePromptStateSync();
@@ -1589,7 +1835,10 @@ function mountWorkbenchUI(node) {
   studio.className = "tb-studio";
   studio.dataset.theme = state.theme;
   studio.tabIndex = -1;
-  studio.addEventListener("pointerdown", (e) => e.stopPropagation());
+  studio.addEventListener("pointerdown", (e) => {
+    if (e.button === 1) return;
+    e.stopPropagation();
+  });
   studio.addEventListener("mousedown", (e) => {
     if (e.button === 2) e.stopPropagation();
   });
@@ -1717,6 +1966,7 @@ function mountWorkbenchUI(node) {
     e.stopPropagation();
     setBatchCount(state.batch_count + 1);
   });
+  batchInput.addEventListener("wheel", (e) => { if (document.activeElement === batchInput) e.preventDefault(); }, { passive: false });
   batchInput.addEventListener("change", () => setBatchCount(batchInput.value));
   batchInput.addEventListener("keydown", (e) => {
     e.stopPropagation();
@@ -1809,6 +2059,132 @@ function mountWorkbenchUI(node) {
     }
   });
 
+
+  // Full-Card Drag & Drop (OS Files + ComfyUI Asset Library) + Red Full State + Per-Slot Replace
+  const dropOverlay = document.createElement("div");
+  dropOverlay.className = "tb-drop-overlay";
+  dropOverlay.innerHTML = `
+    <div class="tb-drop-icon">
+      <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+    </div>
+    <div class="tb-drop-title">松开上传图片</div>
+    <div class="tb-drop-sub">支持本地图片或从左侧资产库直接拖入任意位置（最多 6 张）</div>
+  `;
+  const dropTitleEl = dropOverlay.querySelector(".tb-drop-title");
+  const dropSubEl = dropOverlay.querySelector(".tb-drop-sub");
+  studio.appendChild(dropOverlay);
+
+  const ingestDataTransfer = async (dt, targetIdx = -1) => {
+    if (!dt) return false;
+    const osFiles = Array.from(dt.files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+    if (osFiles.length > 0) {
+      await ingestFiles(osFiles, targetIdx);
+      showToast(targetIdx >= 0 ? `已替换图${targetIdx + 1}` : `已上传 ${osFiles.length} 张参考图`);
+      return true;
+    }
+    const urls = extractImageUrlsFromDataTransfer(dt);
+    if (urls.length > 0) {
+      const fetched = [];
+      for (const u of urls) {
+        if (targetIdx >= 0 && fetched.length >= 1) break;
+        if (targetIdx < 0 && state.images.length + fetched.length >= 6) break;
+        try {
+          fetched.push(await fetchUrlAsImageFile(u));
+        } catch (err) {
+          console.warn("[TURBULAB] Asset fetch failed:", u, err);
+        }
+      }
+      if (fetched.length > 0) {
+        await ingestFiles(fetched, targetIdx);
+        showToast(targetIdx >= 0 ? `已替换图${targetIdx + 1}` : `已从资产库导入 ${fetched.length} 张参考图`);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let activeReplaceSlot = null;
+  const clearReplaceHighlight = () => {
+    if (activeReplaceSlot) {
+      activeReplaceSlot.classList.remove("replace-over");
+      activeReplaceSlot = null;
+    }
+  };
+
+  const syncDropOverlayState = () => {
+    const isFull = state.images.length >= 6;
+    dropOverlay.classList.toggle("is-full", isFull);
+    if (isFull) {
+      dropTitleEl.textContent = "参考图已满 (6/6)";
+      dropSubEl.textContent = "拖到已有图片上可直接替换，或先移除旧图";
+    } else {
+      dropTitleEl.textContent = "松开上传图片";
+      dropSubEl.textContent = `当前 ${state.images.length}/6 张 · 拖入空白处继续添加，拖到已有图上直接替换`;
+    }
+  };
+
+  let cardDragDepth = 0;
+  const handleDragHover = (e) => {
+    const slotEl = e.target?.closest?.(".tb-slot.has-img");
+    if (slotEl) {
+      if (activeReplaceSlot !== slotEl) {
+        clearReplaceHighlight();
+        activeReplaceSlot = slotEl;
+        slotEl.classList.add("replace-over");
+      }
+      dropOverlay.classList.remove("active");
+    } else {
+      clearReplaceHighlight();
+      syncDropOverlayState();
+      dropOverlay.classList.add("active");
+    }
+  };
+
+  studio.addEventListener("dragenter", (e) => {
+    if (!isLikelyImageDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    cardDragDepth++;
+    handleDragHover(e);
+  });
+  studio.addEventListener("dragover", (e) => {
+    if (!isLikelyImageDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    handleDragHover(e);
+  });
+  studio.addEventListener("dragleave", (e) => {
+    if (cardDragDepth <= 0) return;
+    e.stopPropagation();
+    cardDragDepth--;
+    if (cardDragDepth <= 0) {
+      cardDragDepth = 0;
+      clearReplaceHighlight();
+      dropOverlay.classList.remove("active");
+    }
+  });
+  studio.addEventListener("drop", async (e) => {
+    if (!isLikelyImageDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const slotEl = e.target?.closest?.(".tb-slot.has-img");
+    const targetIdx = slotEl ? Number(slotEl.dataset.slotIdx) : -1;
+    cardDragDepth = 0;
+    clearReplaceHighlight();
+    dropOverlay.classList.remove("active");
+
+    if (Number.isInteger(targetIdx) && targetIdx >= 0 && targetIdx < state.images.length) {
+      await ingestDataTransfer(e.dataTransfer, targetIdx);
+      return;
+    }
+    if (state.images.length >= 6) {
+      showToast("参考图已满 (6/6)，可拖到已有图片上直接替换");
+      return;
+    }
+    await ingestDataTransfer(e.dataTransfer, -1);
+  });
+
   fileInput.addEventListener("change", () => {
     const idx = replaceTargetIndex;
     replaceTargetIndex = -1;
@@ -1829,8 +2205,13 @@ function mountWorkbenchUI(node) {
   clearBtn.textContent = "清空";
   clearBtn.addEventListener("click", (e) => {
     e.stopPropagation();
+    promptArea.focus();
+    promptArea.select();
+    let undoneOk = false;
+    try { undoneOk = document.execCommand("delete"); } catch (_) {}
+    if (!undoneOk) promptArea.value = "";
     state.prompt = "";
-    promptArea.value = "";
+    showToast("已清空提示词（Ctrl+Z 可撤销）");
     syncState();
   });
   promptHead.appendChild(promptLbl);
@@ -1839,32 +2220,22 @@ function mountWorkbenchUI(node) {
   const promptArea = document.createElement("textarea");
   promptArea.className = "tb-textarea";
   promptArea.placeholder = "描述你想修改的光影、材质、构图或细节...";
-  promptArea.setAttribute("data-capture-wheel", "true");
   promptArea.value = state.prompt;
   promptArea.addEventListener("input", () => {
     state.prompt = promptArea.value;
     syncState();
   });
-  promptArea.addEventListener("pointerenter", () => {
-    try {
-      promptArea.focus({ preventScroll: true });
-    } catch (_) {}
-  });
-  promptArea.addEventListener(
-    "wheel",
-    (e) => {
+  promptArea.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
       e.stopPropagation();
-      if (promptArea.scrollHeight > promptArea.clientHeight) {
-        const before = promptArea.scrollTop;
-        promptArea.scrollTop += e.deltaY;
-        if (promptArea.scrollTop !== before) {
-          e.preventDefault();
-        }
-      }
-    },
-    { passive: false }
-  );
-  promptArea.addEventListener("keydown", (e) => e.stopPropagation());
+      syncState();
+      triggerComfyRun(state.batch_count);
+      showToast(state.batch_count > 1 ? `已提交 ${state.batch_count} 次生成任务` : "已启动生成任务");
+      return;
+    }
+    e.stopPropagation();
+  });
 
   promptSec.appendChild(promptHead);
   promptSec.appendChild(promptArea);
@@ -1960,6 +2331,13 @@ function mountWorkbenchUI(node) {
   };
   rulerWrap.addEventListener("pointerup", endSliderDrag);
   rulerWrap.addEventListener("pointercancel", endSliderDrag);
+  rulerWrap.addEventListener("dblclick", (e) => {
+    e.stopPropagation();
+    state.strength = 0.5;
+    renderFidelity();
+    syncState();
+    showToast("已重置为默认 0.50");
+  });
 
   // ----- LEFT COLUMN: Output Resolution Segmented Bar (Ref Image 3) -----
   const resCard = document.createElement("div");
@@ -2226,6 +2604,10 @@ function mountWorkbenchUI(node) {
     state.images.forEach((item, idx) => {
       const slot = document.createElement("div");
       slot.className = "tb-slot has-img" + (item.enabled === false ? " disabled" : "");
+      slot.dataset.slotIdx = String(idx);
+      const replaceMask = document.createElement("div");
+      replaceMask.className = "tb-slot-replace-mask";
+      replaceMask.textContent = `松开替换图${idx + 1}`;
 
       const img = document.createElement("img");
       img.src = buildInputImgUrl(item.name);
@@ -2273,6 +2655,7 @@ function mountWorkbenchUI(node) {
       slot.appendChild(img);
       slot.appendChild(badge);
       slot.appendChild(tools);
+      slot.appendChild(replaceMask);
       imgGrid.appendChild(slot);
     });
 
@@ -2463,7 +2846,7 @@ function mountWorkbenchUI(node) {
   });
   domWidget.computeSize = () => [960, 720];
 
-  node.size = [980, 762];
+  node.size = [1004, 762];
   node.resizable = false;
 
   const origOnConfigure = node.onConfigure;
