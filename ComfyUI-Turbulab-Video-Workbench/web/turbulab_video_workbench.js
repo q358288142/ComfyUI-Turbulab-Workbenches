@@ -1,25 +1,37 @@
 /**
- * TURBULAB 视频工作台 — Pure-White Minimalist Single-Card Video Studio for ComfyUI
+ * TURBULAB 视频工作台 (v3.0) — Carbon+Lime / Alabaster Dual-Theme Video Studio
  * Path: web/turbulab_video_workbench.js
  *
- * Features:
- *   - Zero top gap & invisible single TURBULAB_VIDEO_PIPE wire
- *   - Left: 6-image drop grid (upload, sidebar drag-in, drag-to-replace, individual hide/show ●/○, delete ×)
- *     + Prompt + Duration (seconds T-slider + quick pills) + Aspect Ratio (16:9 / 9:16 / 3:4 / 4:3 / 1:1)
- *     + P-tier Resolution (480p / 540p / 720p / 1080p — zero megapixels!)
- *   - Right: Auto-capturing Video Preview Player (automatically catches any SaveVideo / VHS_VideoCombine output!) + Download button
+ * Updates in v3.0:
+ *   - Removed right-side floating rail; unified single-card studio architecture
+ *   - Bi-directional ComfyUI theme linkage (Obsidian Dark <-> Light) with [☾ DARK | ☀ LIGHT] capsule switcher
+ *   - Pure carbon black + acid neon-lime (#B8FF2C) dark palette & architectural alabaster light palette
+ *   - Tactile hardware segmented pill controls with geometric aspect-ratio icons & precision scrollbar
+ *   - Double-bezel "START" pill button with hover-reveal single-run batch count drawer (1–16)
+ *   - Full-width bottom segmented vertical-bar progress indicator wired to ComfyUI live progress events
+ *   - Right-click context menu on output video/GIF (copy current frame PNG, copy video link, download, open)
+ *   - Retains full end-to-end Subgraph/ResolutionSelector resolution enforcement & decoded MP4 pixel readout
  */
 
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
-const STYLE_ID = "turbulab-video-workbench-styles-v1";
+const STYLE_ID = "turbulab-video-workbench-styles-v31";
+const THEME_STORAGE_KEY = "turbulab_workbench_theme";
+const THEME_EVENT_NAME = "turbulab:theme-change";
 
-const RATIOS = ["16:9", "9:16", "3:4", "4:3", "1:1"];
+const RATIOS = [
+  { key: "16:9", icon: `<svg viewBox="0 0 20 14"><rect x="1.5" y="2" width="17" height="10" rx="1.8"/></svg>` },
+  { key: "9:16", icon: `<svg viewBox="0 0 14 20"><rect x="2.5" y="1.5" width="9" height="17" rx="1.8"/></svg>` },
+  { key: "3:4", icon: `<svg viewBox="0 0 16 20"><rect x="2" y="1.5" width="12" height="17" rx="1.8"/></svg>` },
+  { key: "4:3", icon: `<svg viewBox="0 0 20 16"><rect x="1.5" y="2" width="17" height="12" rx="1.8"/></svg>` },
+  { key: "1:1", icon: `<svg viewBox="0 0 18 18"><rect x="2" y="2" width="14" height="14" rx="1.8"/></svg>` },
+];
+
 const QUALITIES = [
   { key: "480p", title: "480p", tag: "8G流畅", shortSide: 480 },
   { key: "540p", title: "540p", tag: "12G推荐", shortSide: 544 },
-  { key: "720p", title: "720p", tag: "高清", shortSide: 704 },
+  { key: "720p", title: "720p", tag: "高清", shortSide: 736 },
   { key: "1080p", title: "1080p", tag: "高显存", shortSide: 1088 },
 ];
 
@@ -31,13 +43,160 @@ const RATIO_NUM = {
   "1:1": [1, 1],
 };
 
+const PROGRESS_SEGMENTS = 60;
+
+const VIDEO_LATENT_GEN_CLASSES = new Set([
+  "MiniMaxH3ReferenceToVideo",
+  "MiniMaxH3ImageToVideo",
+  "WanImageToVideo",
+  "WanFirstLastFrameToVideo",
+  "WanVaceToVideo",
+  "Wan22ImageToVideoLatent",
+  "WanTrackToVideo",
+  "WanCameraImageToVideo",
+  "WanPhantomSubjectToVideo",
+  "WanVideoEmptyEmbeds",
+  "WanVideoImageToVideoEncode",
+  "EmptyHunyuanLatentVideo",
+  "HunyuanImageToVideo",
+  "HyVideoSampler",
+  "EmptyLTXVLatentVideo",
+  "LTXVImgToVideo",
+  "EmptyMochiLatentVideo",
+  "EmptyCosmosLatentVideo",
+  "CosmosImageToVideoLatent",
+  "EmptyLatentVideo",
+]);
+
+const VIDEO_SINK_CLASSES = new Set([
+  "CreateVideo",
+  "VHS_VideoCombine",
+  "SaveVideo",
+  "SaveWEBM",
+]);
+
 const activeVideoUpdaters = new Set();
+const activeVideoProgressListeners = new Set();
+const mountedVideoNodes = new Map();
 let videoListenerRegistered = false;
+let videoPromptPatcherInstalled = false;
+let videoThemeWatcherInstalled = false;
+let suppressVideoThemeSyncUntil = 0;
+
+let sharedVideoProgress = {
+  running: false,
+  percent: 0,
+  value: 0,
+  max: 0,
+  label: "就绪",
+};
+
+function readComfyPaletteId() {
+  try {
+    const v = app?.extensionManager?.setting?.get?.("Comfy.ColorPalette");
+    if (typeof v === "string" && v) return v;
+  } catch (_) {}
+  try {
+    const v = app?.ui?.settings?.getSettingValue?.("Comfy.ColorPalette");
+    if (typeof v === "string" && v) return v;
+  } catch (_) {}
+  return "";
+}
+
+function paletteIdToTheme(paletteId) {
+  const id = String(paletteId || "").toLowerCase();
+  if (!id) return null;
+  if (id === "light" || id.includes("milk") || id.includes("light")) return "light";
+  return "dark";
+}
+
+function getSavedTheme() {
+  const comfyTheme = paletteIdToTheme(readComfyPaletteId());
+  if (comfyTheme) return comfyTheme;
+  try {
+    const t = localStorage.getItem(THEME_STORAGE_KEY);
+    if (t === "light" || t === "dark") return t;
+  } catch (_) {}
+  return "dark";
+}
+
+function savePreferredTheme(theme) {
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch (_) {}
+}
+
+function normalizeTheme(t) {
+  return t === "light" ? "light" : t === "dark" ? "dark" : getSavedTheme();
+}
+
+async function applyComfyThemePalette(theme) {
+  const targetPalette = theme === "light" ? "light" : "obsidian_dark";
+  suppressVideoThemeSyncUntil = Date.now() + 900;
+  try {
+    if (app?.extensionManager?.setting && typeof app.extensionManager.setting.set === "function") {
+      await app.extensionManager.setting.set("Comfy.ColorPalette", targetPalette);
+      return;
+    }
+  } catch (_) {}
+  try {
+    if (app?.ui?.settings && typeof app.ui.settings.setSettingValue === "function") {
+      await app.ui.settings.setSettingValue("Comfy.ColorPalette", targetPalette);
+    }
+  } catch (_) {}
+}
+
+function broadcastThemeChange(theme, syncComfy = true) {
+  savePreferredTheme(theme);
+  if (syncComfy) {
+    applyComfyThemePalette(theme);
+  }
+  try {
+    window.dispatchEvent(new CustomEvent(THEME_EVENT_NAME, { detail: { theme } }));
+  } catch (_) {}
+}
+
+function installComfyThemeWatcher() {
+  if (videoThemeWatcherInstalled) return;
+  videoThemeWatcherInstalled = true;
+  let lastPalette = readComfyPaletteId();
+  setInterval(() => {
+    if (Date.now() < suppressVideoThemeSyncUntil) return;
+    const cur = readComfyPaletteId();
+    if (cur && cur !== lastPalette) {
+      lastPalette = cur;
+      const mapped = paletteIdToTheme(cur);
+      if (mapped) {
+        broadcastThemeChange(mapped, false);
+      }
+    }
+  }, 800);
+}
+
+function emitVideoProgress(patch) {
+  sharedVideoProgress = { ...sharedVideoProgress, ...patch };
+  for (const fn of activeVideoProgressListeners) {
+    try {
+      fn(sharedVideoProgress);
+    } catch (_) {}
+  }
+}
+
+function align32(v) {
+  return Math.max(64, Math.floor(v / 32 + 0.5) * 32);
+}
+
+function computeWH(ratioKey, qualityKey) {
+  const [rw, rh] = RATIO_NUM[ratioKey] || [3, 4];
+  const q = QUALITIES.find((x) => x.key === String(qualityKey || "480p").toLowerCase()) || QUALITIES[0];
+  const s = q.shortSide;
+  if (rw <= rh) return [align32(s), align32(s * (rh / rw))];
+  return [align32(s * (rw / rh)), align32(s)];
+}
 
 function registerVideoListener() {
   if (videoListenerRegistered) return;
   videoListenerRegistered = true;
-  // Automatically catch generated video outputs from SaveVideo / VHS_VideoCombine / ComfyUI executed events
   api.addEventListener("executed", (ev) => {
     const out = ev?.detail?.output;
     if (!out) return;
@@ -50,24 +209,278 @@ function registerVideoListener() {
       (item) => item?.filename && /\.(mp4|webm|mov|mkv|gif)$/i.test(item.filename)
     );
     if (!vid) return;
+    const stamped = { ...vid, _ts: Date.now() };
     for (const fn of activeVideoUpdaters) {
       try {
-        fn(vid);
+        fn(stamped);
       } catch (_) {}
     }
   });
+  api.addEventListener("execution_start", () => {
+    emitVideoProgress({ running: true, percent: 4, value: 0, max: 0, label: "启动中" });
+  });
+  api.addEventListener("progress", (ev) => {
+    const d = ev?.detail || {};
+    const val = Number(d.value) || 0;
+    const max = Number(d.max) || 0;
+    const pct = max > 0 ? Math.max(2, Math.min(99, Math.round((val / max) * 100))) : 50;
+    emitVideoProgress({
+      running: true,
+      percent: pct,
+      value: val,
+      max,
+      label: max > 0 ? `生成中 ${val}/${max}` : "生成中",
+    });
+  });
+  api.addEventListener("executing", (ev) => {
+    const node = ev?.detail?.node ?? ev?.detail;
+    if (node === null || node === undefined) {
+      emitVideoProgress({ running: false, percent: 100, label: "已完成" });
+    } else if (!sharedVideoProgress.running) {
+      emitVideoProgress({ running: true, percent: Math.max(sharedVideoProgress.percent, 8), label: "执行中" });
+    }
+  });
+  api.addEventListener("execution_success", () => {
+    emitVideoProgress({ running: false, percent: 100, label: "已完成" });
+  });
+  api.addEventListener("execution_error", () => {
+    emitVideoProgress({ running: false, percent: 0, label: "执行出错" });
+  });
+  api.addEventListener("execution_interrupted", () => {
+    emitVideoProgress({ running: false, percent: 0, label: "已中断" });
+  });
 }
 
-function align32(v) {
-  return Math.max(64, Math.round(v / 32) * 32);
+async function triggerComfyRun(batchCount = 1) {
+  const count = Math.max(1, Math.min(16, Math.round(Number(batchCount) || 1)));
+  try {
+    if (app && typeof app.queuePrompt === "function") {
+      await app.queuePrompt(0, count);
+      return true;
+    }
+  } catch (err) {
+    console.warn("[TURBULAB 视频工作台] app.queuePrompt failed, trying button fallback:", err);
+  }
+  const btn = document.querySelector('[data-testid="queue-button"], .comfyui-queue-button, #queue-button');
+  if (btn) {
+    for (let i = 0; i < count; i++) btn.click();
+    return true;
+  }
+  return false;
 }
 
-function computeWH(ratioKey, qualityKey) {
-  const [rw, rh] = RATIO_NUM[ratioKey] || [3, 4];
-  const q = QUALITIES.find((x) => x.key === qualityKey) || QUALITIES[0];
-  const s = q.shortSide;
-  if (rw <= rh) return [align32(s), align32(s * (rh / rw))];
-  return [align32(s * (rw / rh)), align32(s)];
+function isVideoGenClass(classType) {
+  if (!classType || typeof classType !== "string") return false;
+  if (VIDEO_LATENT_GEN_CLASSES.has(classType)) return true;
+  return /^(MiniMaxH3.*ToVideo|Wan.*ToVideo.*|Empty.*LatentVideo|LTXVImgToVideo)$/i.test(classType);
+}
+
+function patchVideoResolutionInPrompt(output) {
+  if (!output || typeof output !== "object") return;
+
+  const wbEntries = Object.entries(output).filter(([, e]) => e?.class_type === "TurbulabVideoWorkbench");
+  if (wbEntries.length === 0) return;
+
+  for (const [wbId, wbEntry] of wbEntries) {
+    const liveGetter = mountedVideoNodes.get(String(wbId));
+    if (typeof liveGetter === "function" && wbEntry.inputs) {
+      wbEntry.inputs.state_json = liveGetter();
+    }
+  }
+
+  const [primaryWbId, primaryWbEntry] = wbEntries[0];
+  let parsedState = {};
+  try {
+    parsedState = JSON.parse(primaryWbEntry?.inputs?.state_json || "{}");
+  } catch (_) {}
+  const [targetW, targetH] = computeWH(parsedState.ratio || "3:4", parsedState.quality || "480p");
+
+  let unpackId = null;
+  for (const [nid, entry] of Object.entries(output)) {
+    if (entry?.class_type === "TurbulabVideoWorkbenchUnpack") {
+      const pipeLink = entry.inputs?.pipe;
+      if (Array.isArray(pipeLink) && String(pipeLink[0]) === String(primaryWbId)) {
+        unpackId = String(nid);
+        break;
+      }
+      if (!unpackId) unpackId = String(nid);
+    }
+  }
+
+  const wValue = unpackId ? [unpackId, 8] : targetW;
+  const hValue = unpackId ? [unpackId, 9] : targetH;
+
+  const resSelectorIds = new Set();
+  for (const [nid, entry] of Object.entries(output)) {
+    if (entry?.class_type === "ResolutionSelector") {
+      resSelectorIds.add(String(nid));
+    }
+  }
+
+  if (resSelectorIds.size > 0) {
+    for (const [, entry] of Object.entries(output)) {
+      if (!entry?.inputs || typeof entry.inputs !== "object") continue;
+      for (const [inKey, inVal] of Object.entries(entry.inputs)) {
+        if (Array.isArray(inVal) && inVal.length === 2 && resSelectorIds.has(String(inVal[0]))) {
+          if (Number(inVal[1]) === 0) entry.inputs[inKey] = Array.isArray(wValue) ? [...wValue] : wValue;
+          else if (Number(inVal[1]) === 1) entry.inputs[inKey] = Array.isArray(hValue) ? [...hValue] : hValue;
+        }
+      }
+    }
+  }
+
+  for (const [, entry] of Object.entries(output)) {
+    if (!entry?.inputs || typeof entry.inputs !== "object") continue;
+    if (
+      isVideoGenClass(entry.class_type) ||
+      (entry.class_type === "LatentUpscale" &&
+        typeof entry.inputs.width === "number" &&
+        typeof entry.inputs.height === "number")
+    ) {
+      if ("width" in entry.inputs || "height" in entry.inputs) {
+        entry.inputs.width = Array.isArray(wValue) ? [...wValue] : wValue;
+        entry.inputs.height = Array.isArray(hValue) ? [...hValue] : hValue;
+      }
+    }
+  }
+
+  for (const [, sinkEntry] of Object.entries(output)) {
+    if (!VIDEO_SINK_CLASSES.has(sinkEntry?.class_type) || !sinkEntry?.inputs) continue;
+    const framesRef = sinkEntry.inputs.images || sinkEntry.inputs.video;
+    if (Array.isArray(framesRef) && framesRef.length === 2) {
+      const upstream = output[String(framesRef[0])];
+      if (
+        upstream &&
+        (upstream.class_type === "ImageScale" || upstream.class_type === "ImageResizeKJ" || upstream.class_type === "ImageResize+") &&
+        upstream.inputs &&
+        typeof upstream.inputs.width === "number" &&
+        typeof upstream.inputs.height === "number" &&
+        upstream.inputs.width > 0 &&
+        upstream.inputs.height > 0
+      ) {
+        upstream.inputs.width = Array.isArray(wValue) ? [...wValue] : wValue;
+        upstream.inputs.height = Array.isArray(hValue) ? [...hValue] : hValue;
+      }
+    }
+  }
+}
+
+function installVideoPromptPatcher() {
+  if (videoPromptPatcherInstalled || !api || typeof api.queuePrompt !== "function") return;
+  videoPromptPatcherInstalled = true;
+  const origQueuePrompt = api.queuePrompt;
+  api.queuePrompt = async function (number, promptData, ...rest) {
+    try {
+      if (promptData?.output) {
+        patchVideoResolutionInPrompt(promptData.output);
+      }
+    } catch (err) {
+      console.warn("[TURBULAB 视频工作台] Resolution enforcement warning:", err);
+    }
+    return origQueuePrompt.call(this, number, promptData, ...rest);
+  };
+}
+
+function syncCanvasDownstreamResolution(wbNode, targetW, targetH) {
+  const graph = wbNode?.graph || app?.graph;
+  if (!graph || !Array.isArray(wbNode?.outputs)) return;
+
+  const pipeOut = wbNode.outputs[0];
+  if (!pipeOut || !Array.isArray(pipeOut.links)) return;
+
+  for (const lid of pipeOut.links) {
+    const link = graph.links?.[lid];
+    if (!link) continue;
+    const unpackNode = graph.getNodeById ? graph.getNodeById(link.target_id) : null;
+    if (!unpackNode || unpackNode.comfyClass !== "TurbulabVideoWorkbenchUnpack") continue;
+
+    const visitedTargets = new Set();
+    if (Array.isArray(unpackNode.outputs)) {
+      for (const out of unpackNode.outputs) {
+        if (!Array.isArray(out?.links)) continue;
+        for (const uLid of out.links) {
+          const uLink = graph.links?.[uLid];
+          if (uLink) visitedTargets.add(uLink.target_id);
+        }
+      }
+    }
+
+    for (const targetId of visitedTargets) {
+      const targetNode = graph.getNodeById ? graph.getNodeById(targetId) : null;
+      if (!targetNode) continue;
+
+      if (Array.isArray(targetNode.inputs) && typeof unpackNode.connect === "function") {
+        const wInIdx = targetNode.inputs.findIndex((inp) => inp?.name === "width");
+        const hInIdx = targetNode.inputs.findIndex((inp) => inp?.name === "height");
+        if (wInIdx >= 0 && targetNode.inputs[wInIdx].link == null) {
+          try {
+            unpackNode.connect(8, targetNode, wInIdx);
+          } catch (_) {}
+        }
+        if (hInIdx >= 0 && targetNode.inputs[hInIdx].link == null) {
+          try {
+            unpackNode.connect(9, targetNode, hInIdx);
+          } catch (_) {}
+        }
+      }
+
+      if (Array.isArray(targetNode.widgets)) {
+        for (const w of targetNode.widgets) {
+          if (w?.name === "width") {
+            w.value = targetW;
+            if (typeof w.callback === "function") {
+              try {
+                w.callback(targetW);
+              } catch (_) {}
+            }
+          } else if (w?.name === "height") {
+            w.value = targetH;
+            if (typeof w.callback === "function") {
+              try {
+                w.callback(targetH);
+              } catch (_) {}
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+async function copyVideoFrameToClipboard(mediaEl) {
+  if (!mediaEl) throw new Error("No media element");
+  const w = mediaEl.videoWidth || mediaEl.naturalWidth || 0;
+  const h = mediaEl.videoHeight || mediaEl.naturalHeight || 0;
+  if (w <= 0 || h <= 0) throw new Error("Media not loaded");
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(mediaEl, 0, 0, w, h);
+  const pngBlob = await new Promise((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encode failed"))), "image/png");
+  });
+  if (navigator.clipboard && window.ClipboardItem) {
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+    return true;
+  }
+  throw new Error("Clipboard image API unavailable");
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand("copy");
+  ta.remove();
+  return true;
 }
 
 function injectStyles() {
@@ -75,96 +488,510 @@ function injectStyles() {
   const style = document.createElement("style");
   style.id = STYLE_ID;
   style.textContent = `
-    .tb-vstudio {
-      font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-      background: #ffffff;
-      color: #16171a;
-      border-radius: 20px;
-      padding: 18px;
-      margin-top: -18px;
+    .tbv-studio, .tbv-studio * {
       box-sizing: border-box;
-      width: 100%;
-      display: grid;
-      grid-template-columns: 430px 1fr;
-      gap: 18px;
-      border: 1px solid rgba(0, 0, 0, 0.06);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
-      user-select: none;
-      overflow: hidden;
+      font-family: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
     }
-    .tb-vstudio * { box-sizing: border-box; }
-    .tb-vl { display: flex; flex-direction: column; gap: 12px; }
-    .tb-vr { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-    .tb-vh {
+
+    /* ==============================================================
+       DARK THEME — Pure Matte Carbon + Acid Neon Lime (#B8FF2C)
+       ============================================================== */
+    .tbv-studio {
+      --tbv-bg: linear-gradient(180deg, #0c0c0d 0%, #070708 100%);
+      --tbv-card-border: #202022;
+      --tbv-card-shadow: 0 22px 54px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+      --tbv-surface: #131315;
+      --tbv-surface-border: #222225;
+      --tbv-surface-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+      --tbv-well: #0b0b0c;
+      --tbv-well-border: #1e1e21;
+      --tbv-well-focus-border: rgba(184, 255, 44, 0.55);
+      --tbv-well-focus-ring: 0 0 0 3px rgba(184, 255, 44, 0.12);
+      --tbv-divider: #242427;
+
+      --tbv-text: #f3f3f4;
+      --tbv-text-sub: #8b8b90;
+      --tbv-text-muted: #5a5a5f;
+
+      --tbv-accent: #b5f22a;
+      --tbv-accent-soft: rgba(181, 242, 42, 0.11);
+      --tbv-accent-border: rgba(181, 242, 42, 0.38);
+      --tbv-accent-ink: #09090a;
+      --tbv-accent-glow: 0 0 10px rgba(181, 242, 42, 0.28);
+
+      --tbv-seg-bg: #141416;
+      --tbv-seg-border: #232326;
+      --tbv-seg-active-bg: #202024;
+      --tbv-seg-active-border: rgba(255, 255, 255, 0.16);
+      --tbv-seg-active-text: #f5f5f7;
+
+      --tbv-scroll-track: #101012;
+      --tbv-scroll-thumb: #2f2f34;
+      --tbv-scroll-thumb-hover: #b8ff2c;
+
+      --tbv-stage-bg: #080809;
+      --tbv-stage-border: #1e1e21;
+      --tbv-slot-bg: #111113;
+      --tbv-slot-border: #242428;
+
+      --tbv-theme-track: #141416;
+      --tbv-theme-border: #26262a;
+      --tbv-theme-active-bg: #f2f3f5;
+      --tbv-theme-active-text: #09090a;
+      --tbv-theme-inactive-text: #7e7e84;
+
+      --tbv-start-outer: #111113;
+      --tbv-start-outer-border: #2a2a2e;
+      --tbv-start-inner-border: rgba(255, 255, 255, 0.12);
+      --tbv-start-text: #e8e8ec;
+      --tbv-start-hover-border: rgba(184, 255, 44, 0.65);
+      --tbv-start-hover-text: #b8ff2c;
+      --tbv-start-shadow: 0 8px 22px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+
+      --tbv-pop-bg: #121214;
+      --tbv-pop-border: #2a2a2f;
+      --tbv-pop-shadow: 0 14px 32px rgba(0, 0, 0, 0.72);
+
+      --tbv-prog-off: #26272a;
+      --tbv-prog-on: #f1f2f4;
+      --tbv-prog-on-shadow: none;
+
+      --tbv-btn-bg: #18181b;
+      --tbv-btn-border: #2a2a2f;
+      --tbv-btn-text: #dcdce0;
+      --tbv-btn-hover: #222227;
+      --tbv-btn-pri-bg: #f2f3f5;
+      --tbv-btn-pri-text: #09090a;
+      --tbv-btn-pri-hover: #ffffff;
+
+      width: 960px;
+      height: 720px;
+      background: var(--tbv-bg);
+      color: var(--tbv-text);
+      border-radius: 20px;
+      border: 1px solid var(--tbv-card-border);
+      box-shadow: var(--tbv-card-shadow);
+      padding: 14px 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: relative;
+      overflow: hidden;
+      user-select: none;
+      transition: background 0.2s ease, border-color 0.2s ease, color 0.2s ease;
+    }
+
+    /* ==============================================================
+       LIGHT THEME — Architectural Alabaster / Cool Stone
+       ============================================================== */
+    .tbv-studio[data-theme="light"] {
+      --tbv-bg: linear-gradient(180deg, #f5f6f8 0%, #edeff2 100%);
+      --tbv-card-border: #d5d8de;
+      --tbv-card-shadow: 0 18px 44px rgba(18, 22, 30, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      --tbv-surface: #ffffff;
+      --tbv-surface-border: #dcdfe5;
+      --tbv-surface-shadow: 0 1px 2px rgba(18, 22, 30, 0.03);
+      --tbv-well: #f8f9fa;
+      --tbv-well-border: #d8dbe2;
+      --tbv-well-focus-border: #16171a;
+      --tbv-well-focus-ring: 0 0 0 3px rgba(22, 23, 26, 0.08);
+      --tbv-divider: #e0e3e9;
+
+      --tbv-text: #16171a;
+      --tbv-text-sub: #656871;
+      --tbv-text-muted: #9397a1;
+
+      --tbv-accent: #16171a;
+      --tbv-accent-soft: rgba(22, 23, 26, 0.08);
+      --tbv-accent-border: #16171a;
+      --tbv-accent-ink: #ffffff;
+      --tbv-accent-glow: 0 2px 8px rgba(22, 23, 26, 0.16);
+
+      --tbv-seg-bg: #e7e9ee;
+      --tbv-seg-border: #d7dae1;
+      --tbv-seg-active-bg: #ffffff;
+      --tbv-seg-active-border: #16171a;
+      --tbv-seg-active-text: #16171a;
+
+      --tbv-scroll-track: #eceef2;
+      --tbv-scroll-thumb: #c0c4cd;
+      --tbv-scroll-thumb-hover: #16171a;
+
+      --tbv-stage-bg: #e6e8ec;
+      --tbv-stage-border: #d5d8df;
+      --tbv-slot-bg: #f7f8fa;
+      --tbv-slot-border: #d5d8df;
+
+      --tbv-theme-track: #e6e8ec;
+      --tbv-theme-border: #d2d5dc;
+      --tbv-theme-active-bg: #16171a;
+      --tbv-theme-active-text: #ffffff;
+      --tbv-theme-inactive-text: #656871;
+
+      --tbv-start-outer: #16171a;
+      --tbv-start-outer-border: #16171a;
+      --tbv-start-inner-border: rgba(255, 255, 255, 0.22);
+      --tbv-start-text: #f5f5f7;
+      --tbv-start-hover-border: #000000;
+      --tbv-start-hover-text: #ffffff;
+      --tbv-start-shadow: 0 6px 16px rgba(18, 22, 30, 0.18);
+
+      --tbv-pop-bg: #ffffff;
+      --tbv-pop-border: #d4d7de;
+      --tbv-pop-shadow: 0 12px 28px rgba(18, 22, 30, 0.16);
+
+      --tbv-prog-off: #d6d9e0;
+      --tbv-prog-on: #16171a;
+      --tbv-prog-on-shadow: none;
+
+      --tbv-btn-bg: #ffffff;
+      --tbv-btn-border: #d4d7de;
+      --tbv-btn-text: #16171a;
+      --tbv-btn-hover: #eff1f4;
+      --tbv-btn-pri-bg: #16171a;
+      --tbv-btn-pri-text: #ffffff;
+      --tbv-btn-pri-hover: #2b2d33;
+    }
+
+    /* TOP STUDIO HEADER BAR */
+    .tbv-topbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      font-size: 11.5px;
-      font-weight: 600;
-      color: #2f3239;
-      margin-bottom: 6px;
-    }
-    .tb-vn { font-size: 10.5px; font-weight: 400; color: #8c9099; font-family: "JetBrains Mono", "PingFang SC", sans-serif; }
-    .tb-vgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 9px; }
-    .tb-vcard {
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--tbv-divider);
+      flex-shrink: 0;
+      gap: 12px;
       position: relative;
-      aspect-ratio: 1 / 1;
-      border-radius: 12px;
-      overflow: hidden;
-      background: #f2f3f5;
-      border: 1px solid rgba(0, 0, 0, 0.07);
-      transition: all 0.15s ease;
+      z-index: 30;
     }
-    .tb-vcard.disabled { opacity: 0.38; filter: grayscale(0.9); }
-    .tb-vcard.replace-hover { border: 2px dashed #111214; transform: scale(0.98); }
-    .tb-vcard img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
-    .tb-vmask {
-      position: absolute;
-      inset: 0;
-      background: rgba(17, 18, 20, 0.72);
-      color: #ffffff;
-      font-size: 11px;
+    .tbv-brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .tbv-brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--tbv-accent);
+      box-shadow: var(--tbv-accent-glow);
+      flex-shrink: 0;
+    }
+    .tbv-brand-title {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: var(--tbv-text);
+      text-transform: uppercase;
+    }
+    .tbv-brand-sub {
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: 0.06em;
+      color: var(--tbv-text-sub);
+      padding-left: 8px;
+      border-left: 1px solid var(--tbv-divider);
+    }
+    .tbv-topbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    /* Theme Switcher Capsule (Ref Image 5) */
+    .tbv-theme-switch {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--tbv-theme-track);
+      border: 1px solid var(--tbv-theme-border);
+      gap: 2px;
+      height: 34px;
+    }
+    .tbv-theme-opt {
+      height: 26px;
+      padding: 0 11px;
+      border-radius: 999px;
+      border: none;
+      background: transparent;
+      color: var(--tbv-theme-inactive-text);
+      font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+      font-size: 10.5px;
       font-weight: 600;
-      display: none;
+      letter-spacing: 0.08em;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+    }
+    .tbv-theme-opt svg {
+      width: 12px;
+      height: 12px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .tbv-theme-opt:hover:not(.active) {
+      color: var(--tbv-text);
+    }
+    .tbv-theme-opt.active {
+      background: var(--tbv-theme-active-bg);
+      color: var(--tbv-theme-active-text);
+      box-shadow: var(--tbv-accent-glow);
+    }
+
+    /* Double-Bezel START Button + Hover Batch Drawer (Ref Image 10) */
+    .tbv-start-wrap {
+      position: relative;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: flex-end;
+    }
+    .tbv-start-btn {
+      position: relative;
+      height: 36px;
+      min-width: 112px;
+      padding: 0 24px;
+      border-radius: 999px;
+      border: 1px solid var(--tbv-start-outer-border);
+      background: var(--tbv-start-outer);
+      color: var(--tbv-start-text);
+      font-family: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 13px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      cursor: pointer;
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      backdrop-filter: blur(3px);
-      pointer-events: none;
+      box-shadow: var(--tbv-start-shadow);
+      transition: border-color 0.16s ease, color 0.16s ease, transform 0.12s ease, box-shadow 0.18s ease;
     }
-    .tb-vcard.replace-hover .tb-vmask { display: flex; }
-    .tb-vtag {
+    .tbv-start-btn::after {
+      content: "";
       position: absolute;
-      left: 6px;
-      top: 6px;
-      background: rgba(17, 18, 20, 0.78);
+      inset: 3px;
+      border-radius: 999px;
+      border: 1px solid var(--tbv-start-inner-border);
+      pointer-events: none;
+      transition: border-color 0.16s ease;
+    }
+    .tbv-start-btn:hover {
+      border-color: var(--tbv-start-hover-border);
+      color: var(--tbv-start-hover-text);
+      box-shadow: var(--tbv-start-shadow), var(--tbv-accent-glow);
+    }
+    .tbv-start-btn:hover::after {
+      border-color: var(--tbv-start-hover-border);
+    }
+    .tbv-start-btn:active {
+      transform: scale(0.97);
+    }
+    .tbv-start-btn.running {
+      border-color: var(--tbv-accent);
+      color: var(--tbv-accent);
+      animation: tbv-start-pulse 1.5s ease-in-out infinite;
+    }
+    .tbv-studio[data-theme="light"] .tbv-start-btn.running {
       color: #ffffff;
+      box-shadow: 0 0 0 3px rgba(22, 23, 26, 0.16);
+    }
+    @keyframes tbv-start-pulse {
+      0%, 100% { box-shadow: var(--tbv-start-shadow), 0 0 0 0 rgba(184, 255, 44, 0.35); }
+      50% { box-shadow: var(--tbv-start-shadow), 0 0 18px 2px rgba(184, 255, 44, 0.32); }
+    }
+
+    .tbv-batch-pop {
+      position: absolute;
+      top: 100%;
+      right: 0;
+      padding-top: 6px;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(-4px);
+      transition: opacity 0.16s ease, transform 0.16s ease;
+      z-index: 60;
+    }
+    .tbv-start-wrap:hover .tbv-batch-pop,
+    .tbv-start-wrap:focus-within .tbv-batch-pop {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0);
+    }
+    .tbv-batch-card {
+      background: var(--tbv-pop-bg);
+      border: 1px solid var(--tbv-pop-border);
+      border-radius: 12px;
+      padding: 8px 10px;
+      box-shadow: var(--tbv-pop-shadow);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
+    .tbv-batch-label {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--tbv-text-sub);
+    }
+    .tbv-batch-ctrl {
+      display: inline-flex;
+      align-items: center;
+      background: var(--tbv-well);
+      border: 1px solid var(--tbv-well-border);
+      border-radius: 8px;
+      overflow: hidden;
+      height: 26px;
+    }
+    .tbv-batch-step {
+      width: 24px;
+      height: 100%;
+      border: none;
+      background: transparent;
+      color: var(--tbv-text-sub);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .tbv-batch-step:hover {
+      background: var(--tbv-accent-soft);
+      color: var(--tbv-accent);
+    }
+    .tbv-batch-input {
+      width: 34px;
+      height: 100%;
+      border: none;
+      border-left: 1px solid var(--tbv-well-border);
+      border-right: 1px solid var(--tbv-well-border);
+      background: transparent;
+      color: var(--tbv-text);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 12px;
+      font-weight: 600;
+      text-align: center;
+      outline: none;
+      -moz-appearance: textfield;
+    }
+    .tbv-batch-input::-webkit-inner-spin-button,
+    .tbv-batch-input::-webkit-outer-spin-button {
+      -webkit-appearance: none;
+      margin: 0;
+    }
+
+    /* MAIN TWO-COLUMN AREA */
+    .tbv-main {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      gap: 18px;
+    }
+    .tbv-left {
+      width: 400px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+    }
+    .tbv-right {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Reference Images Grid */
+    .tbv-grid6 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .tbv-slot {
+      position: relative;
+      height: 106px;
+      border-radius: 12px;
+      border: 1px solid var(--tbv-slot-border);
+      background: var(--tbv-slot-bg);
+      overflow: hidden;
+      transition: border-color 0.16s ease;
+    }
+    .tbv-grid6.compact .tbv-slot {
+      height: 76px;
+    }
+    .tbv-slot.has-img:hover {
+      border-color: var(--tbv-accent-border);
+    }
+    .tbv-slot.disabled img {
+      opacity: 0.25;
+      filter: grayscale(1);
+    }
+    .tbv-slot img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+      cursor: pointer;
+    }
+    .tbv-slot-badge {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(8, 8, 9, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #f3f3f4;
       font-size: 10px;
       font-weight: 600;
-      padding: 2px 6px;
-      border-radius: 6px;
+      backdrop-filter: blur(8px);
       pointer-events: none;
     }
-    .tb-vact { position: absolute; right: 5px; top: 5px; display: flex; gap: 3px; }
-    .tb-vbtn {
-      width: 20px;
-      height: 20px;
-      border: none;
-      border-radius: 50%;
-      background: rgba(17, 18, 20, 0.78);
-      color: #ffffff;
-      font-size: 10.5px;
-      cursor: pointer;
-      display: grid;
-      place-items: center;
+    .tbv-slot-tools {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      display: flex;
+      gap: 4px;
     }
-    .tb-vbtn:hover { background: #000000; }
-    .tb-vbtn.off { background: rgba(135, 138, 146, 0.86); }
-    .tb-vdrop {
-      aspect-ratio: 1 / 1;
-      border-radius: 12px;
-      border: 1.5px dashed #c8ccd4;
-      background: #f7f8fa;
-      color: #6e727c;
+    .tbv-icon-btn {
+      width: 21px;
+      height: 21px;
+      border-radius: 50%;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(10, 10, 12, 0.78);
+      color: #f3f3f4;
+      font-size: 11px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      backdrop-filter: blur(8px);
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .tbv-icon-btn:hover {
+      background: #b8ff2c;
+      border-color: #b8ff2c;
+      color: #09090a;
+    }
+    .tbv-icon-btn.off {
+      color: #6b6b72;
+    }
+    .tbv-add-slot {
+      border: 1px dashed var(--tbv-slot-border);
+      background: var(--tbv-well);
+      color: var(--tbv-text-sub);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -172,155 +999,471 @@ function injectStyles() {
       gap: 4px;
       cursor: pointer;
       font-size: 11px;
-      font-weight: 500;
+      transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
     }
-    .tb-vdrop.wide { grid-column: span 3; aspect-ratio: auto; height: 118px; }
-    .tb-vdrop:hover, .tb-vdrop.dragover { border-color: #111214; background: #eff1f4; color: #111214; }
-    .tb-vprompt {
-      width: 100%;
-      height: 74px;
-      resize: none;
-      border-radius: 11px;
-      border: 1px solid rgba(0, 0, 0, 0.09);
-      background: #f6f7f9;
-      color: #16171a;
-      font-family: inherit;
-      font-size: 12px;
-      line-height: 1.5;
-      padding: 9px 11px;
-      outline: none;
-      user-select: text;
+    .tbv-add-slot:hover {
+      border-color: var(--tbv-accent-border);
+      color: var(--tbv-text);
+      background: var(--tbv-surface);
     }
-    .tb-vprompt:focus { background: #ffffff; border-color: #16171a; }
-    .tb-vlink { border: none; background: transparent; color: #8b8e96; font-size: 10.5px; cursor: pointer; }
-    .tb-vlink:hover { color: #111214; }
-    /* Seconds Slider */
-    .tb-vslider {
-      background: #fafafa;
-      border: 1px solid rgba(0, 0, 0, 0.05);
-      border-radius: 13px;
-      padding: 10px 13px;
+    .tbv-add-slot.dragover {
+      border-color: var(--tbv-accent);
+      background: var(--tbv-accent-soft);
+      color: var(--tbv-accent);
     }
-    .tb-vtrack-wrap { position: relative; height: 26px; display: flex; align-items: center; cursor: ew-resize; touch-action: none; }
-    .tb-vgroove {
-      position: relative;
-      width: 100%;
-      height: 18px;
-      border-radius: 999px;
-      background: linear-gradient(180deg, #e9eaed 0%, #f3f4f6 40%, #f7f8f9 100%);
-      box-shadow: inset 0 1.5px 3px rgba(0, 0, 0, 0.08);
-      overflow: hidden;
+    .tbv-add-plus {
+      font-size: 18px;
+      line-height: 1;
     }
-    .tb-vfill {
-      position: absolute;
-      left: 2.5px;
-      top: 2.5px;
-      bottom: 2.5px;
-      border-radius: 999px;
-      background: linear-gradient(180deg, #494b51 0%, #18191c 28%, #050506 78%);
-      pointer-events: none;
-    }
-    .tb-vknob {
-      position: absolute;
-      top: 50%;
-      width: 27px;
-      height: 27px;
-      border-radius: 50%;
-      transform: translate(-50%, -50%);
-      background: linear-gradient(180deg, #494b51 0%, #16171a 34%, #050506 86%);
-      box-shadow: 0 5px 12px rgba(0, 0, 0, 0.28);
-      display: grid;
-      place-items: center;
-      pointer-events: none;
-    }
-    .tb-vknob svg { width: 12px; height: 12px; fill: #ffffff; }
-    .tb-sec-pills { display: flex; gap: 5px; margin-top: 8px; }
-    .tb-vpill {
+
+    /* Prompt Box with Ref Image 3 Scrollbar */
+    .tbv-prompt-section {
       flex: 1;
-      border: 1px solid rgba(0, 0, 0, 0.08);
-      background: #ffffff;
-      color: #4f525c;
-      font-family: "JetBrains Mono", "PingFang SC", sans-serif;
-      font-size: 11px;
-      font-weight: 600;
-      padding: 6px 4px;
-      border-radius: 8px;
-      cursor: pointer;
+      min-height: 120px;
       display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 3px;
+      flex-direction: column;
+      gap: 6px;
     }
-    .tb-vpill:hover { border-color: #111214; color: #111214; }
-    .tb-vpill.active { background: #111214; color: #ffffff; border-color: #111214; }
-    .tb-vpill-sub { font-family: "PingFang SC", sans-serif; font-size: 9.5px; font-weight: 400; opacity: 0.78; }
-    .tb-vrow5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
-    .tb-vrow4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
-    /* Right Video Stage */
-    .tb-vstage {
-      position: relative;
-      flex: 1;
-      min-height: 430px;
-      border-radius: 14px;
-      overflow: hidden;
-      background: #111215;
-      border: 1px solid rgba(0, 0, 0, 0.08);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-    }
-    .tb-vstage video {
-      width: 100%;
-      height: 100%;
-      max-height: 490px;
-      object-fit: contain;
-      display: block;
-    }
-    .tb-vempty {
-      color: #8c9099;
-      font-size: 12px;
-      text-align: center;
-      line-height: 1.7;
-      padding: 20px;
-    }
-    .tb-vfoot {
+    .tbv-section-head {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
-      background: #f6f7f9;
-      border: 1px solid rgba(0, 0, 0, 0.06);
-      border-radius: 11px;
-      padding: 8px 12px;
+      flex-shrink: 0;
     }
-    .tb-vinfo {
-      font-family: "JetBrains Mono", "PingFang SC", sans-serif;
+    .tbv-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--tbv-text);
+      letter-spacing: 0.02em;
+    }
+    .tbv-sub-hint {
       font-size: 11px;
-      color: #6b6f79;
+      color: var(--tbv-text-sub);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    .tbv-clear-btn {
+      border: none;
+      background: transparent;
+      color: var(--tbv-text-sub);
+      font-size: 11px;
+      cursor: pointer;
+      padding: 2px 5px;
+      border-radius: 6px;
+      transition: color 0.14s ease, background 0.14s ease;
+    }
+    .tbv-clear-btn:hover {
+      color: var(--tbv-text);
+      background: var(--tbv-accent-soft);
+    }
+    .tbv-textarea {
+      flex: 1;
+      width: 100%;
+      min-height: 100px;
+      resize: none;
+      border-radius: 12px;
+      border: 1px solid var(--tbv-well-border);
+      background: var(--tbv-well);
+      color: var(--tbv-text);
+      padding: 11px 12px;
+      font-size: 13px;
+      line-height: 1.58;
+      outline: none;
+      overflow-y: scroll;
+      scrollbar-gutter: stable;
+      scrollbar-width: thin;
+      scrollbar-color: var(--tbv-scroll-thumb) var(--tbv-scroll-track);
+      user-select: text;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .tbv-textarea::placeholder {
+      color: var(--tbv-text-muted);
+    }
+    .tbv-textarea:focus {
+      border-color: var(--tbv-well-focus-border);
+      box-shadow: var(--tbv-well-focus-ring);
+    }
+    .tbv-textarea::-webkit-scrollbar {
+      width: 8px;
+    }
+    .tbv-textarea::-webkit-scrollbar-track {
+      background: var(--tbv-scroll-track);
+      border-radius: 999px;
+      margin: 6px 0;
+    }
+    .tbv-textarea::-webkit-scrollbar-thumb {
+      background: var(--tbv-scroll-thumb);
+      border-radius: 999px;
+      border: 2px solid var(--tbv-scroll-track);
+    }
+    .tbv-textarea::-webkit-scrollbar-thumb:hover {
+      background: var(--tbv-scroll-thumb-hover);
+    }
+
+    /* Hardware Cards & Ref Image 3 Segmented Controls */
+    .tbv-card {
+      background: var(--tbv-surface);
+      border: 1px solid var(--tbv-surface-border);
+      box-shadow: var(--tbv-surface-shadow);
+      border-radius: 13px;
+      padding: 9px 11px;
+      flex-shrink: 0;
+    }
+    .tbv-seg-bar {
+      display: flex;
+      align-items: stretch;
+      margin-top: 7px;
+      padding: 3px;
+      border-radius: 11px;
+      background: var(--tbv-seg-bg);
+      border: 1px solid var(--tbv-seg-border);
+    }
+    .tbv-seg-item {
+      flex: 1;
+      height: 32px;
+      border: 1px solid transparent;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--tbv-text-sub);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      position: relative;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .tbv-seg-item svg {
+      width: 13px;
+      height: 13px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.7;
+      flex-shrink: 0;
+    }
+    .tbv-seg-item + .tbv-seg-item::before {
+      content: "";
+      position: absolute;
+      left: -1px;
+      top: 7px;
+      bottom: 7px;
+      width: 1px;
+      background: var(--tbv-divider);
+      pointer-events: none;
+    }
+    .tbv-seg-item.active::before,
+    .tbv-seg-item.active + .tbv-seg-item::before {
+      opacity: 0;
+    }
+    .tbv-seg-item:hover:not(.active) {
+      color: var(--tbv-text);
+    }
+    .tbv-seg-item.active {
+      background: var(--tbv-seg-active-bg);
+      border-color: var(--tbv-seg-active-border);
+      color: var(--tbv-seg-active-text);
+    }
+    .tbv-q-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      line-height: 1.15;
+    }
+    .tbv-q-tag {
+      font-size: 9px;
+      font-weight: 500;
+      opacity: 0.72;
+    }
+
+    /* RIGHT COLUMN: Video Preview Stage */
+    .tbv-right-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .tbv-spec-pill {
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--tbv-seg-bg);
+      border: 1px solid var(--tbv-seg-border);
+      color: var(--tbv-accent);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .tbv-stage {
+      flex: 1;
+      min-height: 0;
+      border-radius: 14px;
+      border: 1px solid var(--tbv-stage-border);
+      background: var(--tbv-stage-bg);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .tbv-empty-stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      color: var(--tbv-text-muted);
+      font-size: 12.5px;
+      text-align: center;
+      padding: 20px;
+    }
+    .tbv-empty-stage svg {
+      width: 34px;
+      height: 34px;
+      stroke: var(--tbv-text-muted);
+      fill: none;
+      stroke-width: 1.4;
+      opacity: 0.7;
+    }
+    .tbv-video, .tbv-gif {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+      background: #000000;
+    }
+
+    /* Result Bar */
+    .tbv-result-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 11px;
+      border-radius: 12px;
+      background: var(--tbv-surface);
+      border: 1px solid var(--tbv-surface-border);
+      flex-shrink: 0;
+    }
+    .tbv-file-info {
+      font-size: 11px;
+      color: var(--tbv-text-sub);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
       flex: 1;
+      min-width: 0;
     }
-    .tb-vdl {
-      border: none;
-      background: #111214;
-      color: #ffffff;
-      font-family: inherit;
-      font-size: 11.5px;
-      font-weight: 500;
-      padding: 6px 13px;
+    .tbv-result-actions {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+    .tbv-action-btn {
+      height: 29px;
+      padding: 0 11px;
       border-radius: 8px;
+      border: 1px solid var(--tbv-btn-border);
+      background: var(--tbv-btn-bg);
+      color: var(--tbv-btn-text);
+      font-size: 11.5px;
+      font-weight: 600;
       cursor: pointer;
+      transition: all 0.14s ease;
     }
-    .tb-vdl:disabled { opacity: 0.35; cursor: not-allowed; }
+    .tbv-action-btn:hover:not(:disabled) {
+      background: var(--tbv-btn-hover);
+      border-color: var(--tbv-accent-border);
+    }
+    .tbv-action-btn.primary {
+      background: var(--tbv-btn-pri-bg);
+      border-color: var(--tbv-btn-pri-bg);
+      color: var(--tbv-btn-pri-text);
+    }
+    .tbv-action-btn.primary:hover:not(:disabled) {
+      background: var(--tbv-btn-pri-hover);
+    }
+    .tbv-action-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    /* BOTTOM SEGMENTED PROGRESS BAR (Strict Ref Image 3 Piano-Key Bars) */
+    .tbv-prog-dock {
+      flex-shrink: 0;
+      padding: 10px 14px 12px;
+      border-radius: 14px;
+      background: var(--tbv-surface);
+      border: 1px solid var(--tbv-surface-border);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .tbv-prog-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .tbv-prog-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .tbv-prog-pct {
+      font-family: "Inter", "SF Pro Display", -apple-system, sans-serif;
+      font-size: 20px;
+      font-weight: 500;
+      line-height: 1;
+      color: var(--tbv-text);
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.03em;
+    }
+    .tbv-prog-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid var(--tbv-divider);
+      background: var(--tbv-well);
+      color: var(--tbv-text-sub);
+      font-family: ui-monospace, "SF Mono", Menlo, monospace;
+      font-size: 10.5px;
+      font-weight: 500;
+    }
+    .tbv-prog-pill-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--tbv-accent);
+      box-shadow: var(--tbv-accent-glow);
+    }
+    .tbv-prog-status {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--tbv-text-muted);
+    }
+    .tbv-prog-hint {
+      font-size: 10.5px;
+      color: var(--tbv-text-muted);
+    }
+    .tbv-prog-bars {
+      display: grid;
+      grid-template-columns: repeat(${PROGRESS_SEGMENTS}, minmax(0, 1fr));
+      gap: 2px;
+      height: 24px;
+    }
+    .tbv-prog-seg {
+      border-radius: 2px;
+      background: var(--tbv-prog-off);
+      transition: background 0.14s ease;
+    }
+    .tbv-prog-seg.filled {
+      background: var(--tbv-prog-on);
+    }
+
+    /* CUSTOM RIGHT-CLICK CONTEXT MENU & TOAST */
+    .tbv-ctx-menu {
+      position: fixed;
+      min-width: 170px;
+      padding: 5px;
+      border-radius: 12px;
+      background: #141416;
+      border: 1px solid #2b2b30;
+      box-shadow: 0 16px 38px rgba(0, 0, 0, 0.72);
+      z-index: 99999;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-family: "Inter", -apple-system, "PingFang SC", sans-serif;
+    }
+    .tbv-ctx-menu[data-theme="light"] {
+      background: #ffffff;
+      border-color: #d4d7de;
+      box-shadow: 0 14px 32px rgba(18, 22, 30, 0.18);
+    }
+    .tbv-ctx-item {
+      height: 31px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 8px;
+      background: transparent;
+      color: #f3f3f4;
+      font-size: 12px;
+      font-weight: 500;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .tbv-ctx-menu[data-theme="light"] .tbv-ctx-item {
+      color: #16171a;
+    }
+    .tbv-ctx-item:hover {
+      background: rgba(184, 255, 44, 0.16);
+      color: #b8ff2c;
+    }
+    .tbv-ctx-menu[data-theme="light"] .tbv-ctx-item:hover {
+      background: #16171a;
+      color: #ffffff;
+    }
+    .tbv-ctx-kbd {
+      font-size: 10px;
+      opacity: 0.55;
+      font-family: ui-monospace, Menlo, monospace;
+    }
+
+    .tbv-toast {
+      position: absolute;
+      top: 56px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-6px);
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: var(--tbv-accent);
+      color: var(--tbv-accent-ink);
+      font-size: 11.5px;
+      font-weight: 600;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 80;
+      white-space: nowrap;
+    }
+    .tbv-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
   `;
   document.head.appendChild(style);
 }
 
+function buildViewUrl(info) {
+  if (!info || !info.filename) return "";
+  const params = new URLSearchParams({
+    filename: info.filename,
+    type: info.type || "output",
+  });
+  if (info.subfolder) params.set("subfolder", info.subfolder);
+  if (info._ts) params.set("t", String(info._ts));
+  return api.apiURL(`/view?${params.toString()}`);
+}
+
+function buildInputImgUrl(name) {
+  if (!name) return "";
+  const params = new URLSearchParams({ filename: name, type: "input" });
+  return api.apiURL(`/view?${params.toString()}`);
+}
+
 async function uploadImageToComfy(file) {
   const body = new FormData();
-  body.append("image", file);
+  body.append("image", file, file.name || `upload_${Date.now()}.png`);
   body.append("type", "input");
   const resp = await api.fetchApi("/upload/image", { method: "POST", body });
   if (!resp.ok) throw new Error(`Upload failed (${resp.status})`);
@@ -328,111 +1471,73 @@ async function uploadImageToComfy(file) {
   return data.subfolder ? `${data.subfolder}/${data.name}` : data.name;
 }
 
-async function fetchUrlAsFile(url, fallbackName = "asset.png") {
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`Fetch failed (${resp.status})`);
-  const blob = await resp.blob();
-  let filename = fallbackName;
-  try {
-    const parsed = new URL(url, window.location.origin);
-    const qName = parsed.searchParams.get("filename");
-    if (qName) filename = qName;
-  } catch (_) {}
-  if (!/\.(png|jpe?g|webp|bmp|gif)$/i.test(filename)) filename = `${filename}.png`;
-  return new File([blob], filename, { type: blob.type || "image/png" });
+let activeVideoCtxMenu = null;
+function closeVideoCtxMenu() {
+  if (activeVideoCtxMenu) {
+    activeVideoCtxMenu.remove();
+    activeVideoCtxMenu = null;
+  }
 }
 
-async function extractDroppedFiles(dataTransfer) {
-  if (!dataTransfer) return [];
-  const direct = Array.from(dataTransfer.files || []).filter((f) => f.type.startsWith("image/"));
-  if (direct.length > 0) return direct;
+function showVideoContextMenu(x, y, theme, items) {
+  closeVideoCtxMenu();
+  const menu = document.createElement("div");
+  menu.className = "tbv-ctx-menu";
+  menu.dataset.theme = theme;
 
-  const candidateUrls = [];
-  for (const t of Array.from(dataTransfer.types || [])) {
-    let raw = "";
-    try { raw = dataTransfer.getData(t) || ""; } catch (_) { continue; }
-    if (!raw) continue;
-    if (raw.trim().startsWith("{") || raw.trim().startsWith("[")) {
-      try {
-        const obj = JSON.parse(raw);
-        for (const it of Array.isArray(obj) ? obj : [obj]) {
-          if (it?.url) candidateUrls.push(it.url);
-          else if (it?.filename || it?.name) {
-            const p = new URLSearchParams({ filename: it.filename || it.name, type: it.type || "output" });
-            if (it.subfolder) p.set("subfolder", it.subfolder);
-            candidateUrls.push(api.apiURL(`/view?${p.toString()}`));
-          }
-        }
-      } catch (_) {}
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tbv-ctx-item";
+    const span = document.createElement("span");
+    span.textContent = item.label;
+    btn.appendChild(span);
+    if (item.kbd) {
+      const kbd = document.createElement("span");
+      kbd.className = "tbv-ctx-kbd";
+      kbd.textContent = item.kbd;
+      btn.appendChild(kbd);
     }
-    if (t === "text/html") {
-      const m = raw.match(/<img[^>]+src=["']([^"']+)["']/i);
-      if (m && m[1]) candidateUrls.push(m[1].replace(/&amp;/g, "&"));
-    }
-    if (t === "text/uri-list" || t === "text/plain") {
-      for (const line of raw.split(/\r?\n/).map((s) => s.trim())) {
-        if (/^(https?:\/\/|\/api\/view|\/view|blob:|data:image\/)/i.test(line)) candidateUrls.push(line);
-      }
-    }
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      closeVideoCtxMenu();
+      await item.action();
+    });
+    menu.appendChild(btn);
   }
 
-  // Sidebar/browser drag always represents 1 single image — prefer full /view URL and stop after 1st success
-  const sortedUrls = [...new Set(candidateUrls)].sort((a, b) => {
-    const aFull = /\/view\?.*filename=/i.test(a) && !/preview/i.test(a) ? 0 : 1;
-    const bFull = /\/view\?.*filename=/i.test(b) && !/preview/i.test(b) ? 0 : 1;
-    return aFull - bFull;
-  });
-  for (const u of sortedUrls) {
-    try {
-      const f = await fetchUrlAsFile(u);
-      return [f];
-    } catch (_) {}
-  }
-  return [];
-}
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  const clampedX = Math.min(x, window.innerWidth - rect.width - 10);
+  const clampedY = Math.min(y, window.innerHeight - rect.height - 10);
+  menu.style.left = `${Math.max(8, clampedX)}px`;
+  menu.style.top = `${Math.max(8, clampedY)}px`;
+  activeVideoCtxMenu = menu;
 
-function inputImageUrl(name) {
-  const parts = name.split("/");
-  const fname = parts.pop();
-  const sub = parts.join("/");
-  const p = new URLSearchParams({ filename: fname, type: "input" });
-  if (sub) p.set("subfolder", sub);
-  return api.apiURL(`/view?${p.toString()}`);
-}
-
-function outputMediaUrl(info) {
-  if (!info || !info.filename) return "";
-  const p = new URLSearchParams({ filename: info.filename, type: info.type || "output" });
-  if (info.subfolder) p.set("subfolder", info.subfolder);
-  return api.apiURL(`/view?${p.toString()}`);
-}
-
-function cloakVideoNode(node) {
-  if (Array.isArray(node.outputs)) {
-    for (const out of node.outputs) {
-      if (!out) continue;
-      out.label = " ";
-      out.color_on = "rgba(0,0,0,0)";
-      out.color_off = "rgba(0,0,0,0)";
-      if (Array.isArray(out.links) && app.graph?.links) {
-        for (const lid of out.links) {
-          const l = app.graph.links[lid];
-          if (l) l.color = "rgba(0,0,0,0)";
-        }
-      }
+  const dismiss = (ev) => {
+    if (menu.contains(ev.target)) return;
+    closeVideoCtxMenu();
+    window.removeEventListener("pointerdown", dismiss, true);
+    window.removeEventListener("keydown", onKey, true);
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") {
+      closeVideoCtxMenu();
+      window.removeEventListener("pointerdown", dismiss, true);
+      window.removeEventListener("keydown", onKey, true);
     }
-  }
-  if (Array.isArray(node.inputs)) {
-    for (let i = node.inputs.length - 1; i >= 0; i--) {
-      if (node.inputs[i]?.name === "state_json") node.removeInput(i);
-    }
-  }
-  node.widgets_start_y = 2;
+  };
+  setTimeout(() => {
+    window.addEventListener("pointerdown", dismiss, true);
+    window.addEventListener("keydown", onKey, true);
+  }, 0);
 }
 
-function mountVideoWorkbench(node) {
+function mountVideoWorkbenchUI(node) {
   injectStyles();
   registerVideoListener();
+  installVideoPromptPatcher();
+  installComfyThemeWatcher();
 
   const stateWidget = node.widgets?.find((w) => w.name === "state_json");
   if (!stateWidget) return;
@@ -442,384 +1547,813 @@ function mountVideoWorkbench(node) {
   stateWidget.draw = () => {};
   stateWidget.serializeValue = () => stateWidget.value;
 
-  let state = { images: [], prompt: "", seconds: 5, ratio: "3:4", quality: "480p", last_video: null };
+  let state = {
+    images: [],
+    prompt: "",
+    ratio: "3:4",
+    quality: "480p",
+    theme: getSavedTheme(),
+    batch_count: 1,
+    last_video: null,
+  };
+  let decodedDims = null;
+  let currentMediaEl = null;
 
   const loadFromWidget = () => {
     try {
-      const p = JSON.parse(stateWidget.value || "{}");
+      const parsed = JSON.parse(stateWidget.value || "{}");
       state = {
-        images: Array.isArray(p.images) ? p.images.slice(0, 6) : [],
-        prompt: typeof p.prompt === "string" ? p.prompt : "",
-        seconds: Math.max(1, Math.min(20, Math.round(Number(p.seconds) || 5))),
-        ratio: RATIOS.includes(p.ratio) ? p.ratio : "3:4",
-        quality: QUALITIES.some((q) => q.key === p.quality) ? p.quality : "480p",
-        last_video: p.last_video || null,
+        images: Array.isArray(parsed.images) ? parsed.images.slice(0, 6) : [],
+        prompt: typeof parsed.prompt === "string" ? parsed.prompt : "",
+        ratio: RATIO_NUM[parsed.ratio] ? parsed.ratio : "3:4",
+        quality: QUALITIES.some((q) => q.key === String(parsed.quality || "").toLowerCase())
+          ? String(parsed.quality).toLowerCase()
+          : "480p",
+        theme: normalizeTheme(parsed.theme),
+        batch_count: Math.max(1, Math.min(16, Math.round(Number(parsed.batch_count) || 1))),
+        last_video: parsed.last_video || null,
       };
-    } catch (_) {}
+    } catch (_) {
+      state = {
+        images: [],
+        prompt: "",
+        ratio: "3:4",
+        quality: "480p",
+        theme: getSavedTheme(),
+        batch_count: 1,
+        last_video: null,
+      };
+    }
   };
   loadFromWidget();
 
-  const syncState = () => {
-    stateWidget.value = JSON.stringify(state);
+  const syncState = (healDownstream = false) => {
+    const jsonStr = JSON.stringify(state);
+    stateWidget.value = jsonStr;
+    if (Array.isArray(node.widgets_values) && Array.isArray(node.widgets)) {
+      const wIdx = node.widgets.indexOf(stateWidget);
+      if (wIdx >= 0) node.widgets_values[wIdx] = jsonStr;
+    }
+    if (typeof stateWidget.callback === "function") {
+      try {
+        stateWidget.callback(jsonStr);
+      } catch (_) {}
+    }
+    if (node.id != null) {
+      mountedVideoNodes.set(String(node.id), () => JSON.stringify(state));
+    }
+    if (healDownstream) {
+      const [tw, th] = computeWH(state.ratio, state.quality);
+      syncCanvasDownstreamResolution(node, tw, th);
+    }
     node.setDirtyCanvas(true, true);
   };
 
-  const root = document.createElement("div");
-  root.className = "tb-vstudio";
-  root.addEventListener("pointerdown", (e) => e.stopPropagation());
-  root.addEventListener("wheel", (e) => e.stopPropagation());
+  const studio = document.createElement("div");
+  studio.className = "tbv-studio";
+  studio.dataset.theme = state.theme;
+  studio.tabIndex = -1;
+  studio.addEventListener("pointerdown", (e) => e.stopPropagation());
+  studio.addEventListener("mousedown", (e) => {
+    if (e.button === 2) e.stopPropagation();
+  });
 
-  const left = document.createElement("div");
-  left.className = "tb-vl";
-  const right = document.createElement("div");
-  right.className = "tb-vr";
-  root.appendChild(left);
-  root.appendChild(right);
+  const toastEl = document.createElement("div");
+  toastEl.className = "tbv-toast";
+  studio.appendChild(toastEl);
+  let toastTimer = null;
+  const showToast = (msg) => {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+  };
 
-  // 1. 6-image Reference Grid
-  const imgSec = document.createElement("div");
-  const imgHead = document.createElement("div");
-  imgHead.className = "tb-vh";
-  const imgModeNote = document.createElement("span");
-  imgModeNote.className = "tb-vn";
-  imgHead.innerHTML = `<span>参考图</span>`;
-  imgHead.appendChild(imgModeNote);
+  // ===== TOP STUDIO HEADER BAR =====
+  const topbar = document.createElement("div");
+  topbar.className = "tbv-topbar";
+
+  const brand = document.createElement("div");
+  brand.className = "tbv-brand";
+  brand.innerHTML = `<span class="tbv-brand-dot"></span><span class="tbv-brand-title">TURBULAB</span><span class="tbv-brand-sub">VIDEO STUDIO</span>`;
+  topbar.appendChild(brand);
+
+  const topControls = document.createElement("div");
+  topControls.className = "tbv-topbar-controls";
+
+  // Theme Switcher Capsule (Ref Image 5 + Bi-Directional ComfyUI Linkage)
+  const themeSwitch = document.createElement("div");
+  themeSwitch.className = "tbv-theme-switch";
+  themeSwitch.title = "切换暗黑 / 白天模式（同步联动 ComfyUI 主题）";
+
+  const darkBtn = document.createElement("button");
+  darkBtn.type = "button";
+  darkBtn.className = "tbv-theme-opt";
+  darkBtn.innerHTML = `<svg viewBox="0 0 24 24"><path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.8 6.8 0 0 0 11 11z"/></svg><span>DARK</span>`;
+
+  const lightBtn = document.createElement("button");
+  lightBtn.type = "button";
+  lightBtn.className = "tbv-theme-opt";
+  lightBtn.innerHTML = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/></svg><span>LIGHT</span>`;
+
+  const syncThemeUI = () => {
+    studio.dataset.theme = state.theme;
+    darkBtn.classList.toggle("active", state.theme === "dark");
+    lightBtn.classList.toggle("active", state.theme === "light");
+  };
+
+  darkBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.theme = "dark";
+    syncThemeUI();
+    syncState(false);
+    broadcastThemeChange("dark", true);
+  });
+  lightBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.theme = "light";
+    syncThemeUI();
+    syncState(false);
+    broadcastThemeChange("light", true);
+  });
+  themeSwitch.appendChild(darkBtn);
+  themeSwitch.appendChild(lightBtn);
+  topControls.appendChild(themeSwitch);
+
+  // Double-Bezel START Button + Hover Batch Count Popover (Ref Image 10)
+  const startWrap = document.createElement("div");
+  startWrap.className = "tbv-start-wrap";
+
+  const startBtn = document.createElement("button");
+  startBtn.type = "button";
+  startBtn.className = "tbv-start-btn";
+  startBtn.textContent = "START";
+  startBtn.title = "点击运行（悬停可修改单次生成数量）";
+  startBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    syncState(true);
+    const ok = await triggerComfyRun(state.batch_count);
+    if (ok) {
+      showToast(state.batch_count > 1 ? `已提交 ${state.batch_count} 条视频任务` : "已启动视频生成");
+    }
+  });
+  startWrap.appendChild(startBtn);
+
+  const batchPop = document.createElement("div");
+  batchPop.className = "tbv-batch-pop";
+  const batchCard = document.createElement("div");
+  batchCard.className = "tbv-batch-card";
+  const batchLabel = document.createElement("span");
+  batchLabel.className = "tbv-batch-label";
+  batchLabel.textContent = "单次数量";
+  const batchCtrl = document.createElement("div");
+  batchCtrl.className = "tbv-batch-ctrl";
+
+  const minusBtn = document.createElement("button");
+  minusBtn.type = "button";
+  minusBtn.className = "tbv-batch-step";
+  minusBtn.textContent = "−";
+
+  const batchInput = document.createElement("input");
+  batchInput.type = "number";
+  batchInput.min = "1";
+  batchInput.max = "16";
+  batchInput.className = "tbv-batch-input";
+  batchInput.value = String(state.batch_count);
+
+  const plusBtn = document.createElement("button");
+  plusBtn.type = "button";
+  plusBtn.className = "tbv-batch-step";
+  plusBtn.textContent = "+";
+
+  const setBatchCount = (val) => {
+    const clamped = Math.max(1, Math.min(16, Math.round(Number(val) || 1)));
+    state.batch_count = clamped;
+    batchInput.value = String(clamped);
+    syncState(false);
+  };
+  minusBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setBatchCount(state.batch_count - 1);
+  });
+  plusBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setBatchCount(state.batch_count + 1);
+  });
+  batchInput.addEventListener("change", () => setBatchCount(batchInput.value));
+  batchInput.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      setBatchCount(batchInput.value);
+      batchInput.blur();
+    }
+  });
+
+  batchCtrl.appendChild(minusBtn);
+  batchCtrl.appendChild(batchInput);
+  batchCtrl.appendChild(plusBtn);
+  batchCard.appendChild(batchLabel);
+  batchCard.appendChild(batchCtrl);
+  batchPop.appendChild(batchCard);
+  startWrap.appendChild(batchPop);
+  topControls.appendChild(startWrap);
+
+  topbar.appendChild(topControls);
+  studio.appendChild(topbar);
+
+  // ===== MAIN TWO-COLUMN WORKSPACE =====
+  const mainArea = document.createElement("div");
+  mainArea.className = "tbv-main";
+  const leftCol = document.createElement("div");
+  leftCol.className = "tbv-left";
+  const rightCol = document.createElement("div");
+  rightCol.className = "tbv-right";
+  mainArea.appendChild(leftCol);
+  mainArea.appendChild(rightCol);
+  studio.appendChild(mainArea);
+
+  // ----- LEFT COLUMN: Reference Images Grid -----
   const imgGrid = document.createElement("div");
-  imgGrid.className = "tb-vgrid";
-  imgSec.appendChild(imgHead);
-  imgSec.appendChild(imgGrid);
-  left.appendChild(imgSec);
+  imgGrid.className = "tbv-grid6";
+  leftCol.appendChild(imgGrid);
 
   const fileInput = document.createElement("input");
   fileInput.type = "file";
   fileInput.accept = "image/*";
   fileInput.multiple = true;
   fileInput.style.display = "none";
-  left.appendChild(fileInput);
+  leftCol.appendChild(fileInput);
 
-  let replaceIdx = -1;
+  let replaceTargetIndex = -1;
+
   const ingestFiles = async (files, targetIdx = -1) => {
     const valid = Array.from(files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
     if (valid.length === 0) return;
+
     if (targetIdx >= 0 && targetIdx < state.images.length) {
       try {
-        const up = await uploadImageToComfy(valid[0]);
-        state.images[targetIdx] = { name: up, enabled: state.images[targetIdx].enabled !== false };
-        syncState();
+        const uploadedName = await uploadImageToComfy(valid[0]);
+        state.images[targetIdx] = {
+          name: uploadedName,
+          enabled: state.images[targetIdx].enabled !== false,
+        };
+        syncState(false);
         renderAll();
-      } catch (e) { console.error(e); }
+      } catch (err) {
+        console.error("[TURBULAB 视频工作台] Replace failed:", err);
+      }
       fileInput.value = "";
       return;
     }
-    for (const f of valid) {
+
+    for (const file of valid) {
       if (state.images.length >= 6) break;
       try {
-        const up = await uploadImageToComfy(f);
-        state.images.push({ name: up, enabled: true });
-        syncState();
+        const uploadedName = await uploadImageToComfy(file);
+        state.images.push({ name: uploadedName, enabled: true });
+        syncState(false);
         renderAll();
-      } catch (e) { console.error(e); }
+      } catch (err) {
+        console.error("[TURBULAB 视频工作台] Upload failed:", err);
+      }
     }
     fileInput.value = "";
   };
 
-  fileInput.addEventListener("change", () => {
-    const i = replaceIdx;
-    replaceIdx = -1;
-    ingestFiles(fileInput.files, i);
+  studio.addEventListener("paste", (e) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgFiles = items
+      .filter((it) => it.type && it.type.startsWith("image/"))
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      ingestFiles(imgFiles, -1);
+    }
   });
 
-  function renderImages() {
-    const activeCnt = state.images.filter((i) => i.enabled).length;
-    imgModeNote.textContent =
-      activeCnt === 0 ? "文生视频" : activeCnt === 1 ? "单图 · 图生视频" : activeCnt === 2 ? "双图 · 首尾帧" : `${activeCnt} 图 · 多图融合参考`;
+  fileInput.addEventListener("change", () => {
+    const idx = replaceTargetIndex;
+    replaceTargetIndex = -1;
+    ingestFiles(fileInput.files, idx);
+  });
 
+  // ----- LEFT COLUMN: Enlarged Scrollable Prompt -----
+  const promptSec = document.createElement("div");
+  promptSec.className = "tbv-prompt-section";
+  const promptHead = document.createElement("div");
+  promptHead.className = "tbv-section-head";
+  const promptLbl = document.createElement("span");
+  promptLbl.className = "tbv-label";
+  promptLbl.textContent = "视频提示词";
+  const clearBtn = document.createElement("button");
+  clearBtn.type = "button";
+  clearBtn.className = "tbv-clear-btn";
+  clearBtn.textContent = "清空";
+  clearBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.prompt = "";
+    promptArea.value = "";
+    syncState(false);
+  });
+  promptHead.appendChild(promptLbl);
+  promptHead.appendChild(clearBtn);
+
+  const promptArea = document.createElement("textarea");
+  promptArea.className = "tbv-textarea";
+  promptArea.placeholder = "描述镜头运动、光影变化、材质细节与画面节奏...";
+  promptArea.setAttribute("data-capture-wheel", "true");
+  promptArea.value = state.prompt;
+  promptArea.addEventListener("input", () => {
+    state.prompt = promptArea.value;
+    syncState(false);
+  });
+  promptArea.addEventListener("pointerenter", () => {
+    try {
+      promptArea.focus({ preventScroll: true });
+    } catch (_) {}
+  });
+  promptArea.addEventListener(
+    "wheel",
+    (e) => {
+      e.stopPropagation();
+      if (promptArea.scrollHeight > promptArea.clientHeight) {
+        const before = promptArea.scrollTop;
+        promptArea.scrollTop += e.deltaY;
+        if (promptArea.scrollTop !== before) {
+          e.preventDefault();
+        }
+      }
+    },
+    { passive: false }
+  );
+  promptArea.addEventListener("keydown", (e) => e.stopPropagation());
+
+  promptSec.appendChild(promptHead);
+  promptSec.appendChild(promptArea);
+  leftCol.appendChild(promptSec);
+
+  // ----- LEFT COLUMN: Aspect Ratio Segmented Bar (Ref Image 3) -----
+  const ratioCard = document.createElement("div");
+  ratioCard.className = "tbv-card";
+  const ratioHead = document.createElement("div");
+  ratioHead.className = "tbv-section-head";
+  const ratioLbl = document.createElement("span");
+  ratioLbl.className = "tbv-label";
+  ratioLbl.textContent = "画面比例";
+  const ratioDimHint = document.createElement("span");
+  ratioDimHint.className = "tbv-sub-hint";
+  ratioHead.appendChild(ratioLbl);
+  ratioHead.appendChild(ratioDimHint);
+  ratioCard.appendChild(ratioHead);
+
+  const ratioBar = document.createElement("div");
+  ratioBar.className = "tbv-seg-bar";
+  const ratioBtns = new Map();
+  for (const r of RATIOS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tbv-seg-item";
+    btn.innerHTML = `${r.icon}<span>${r.key}</span>`;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.ratio = r.key;
+      renderControls();
+      syncState(true);
+    });
+    ratioBar.appendChild(btn);
+    ratioBtns.set(r.key, btn);
+  }
+  ratioCard.appendChild(ratioBar);
+  leftCol.appendChild(ratioCard);
+
+  // ----- LEFT COLUMN: Output Quality Segmented Bar (Ref Image 3) -----
+  const qualCard = document.createElement("div");
+  qualCard.className = "tbv-card";
+  const qualHead = document.createElement("div");
+  qualHead.className = "tbv-section-head";
+  const qualLbl = document.createElement("span");
+  qualLbl.className = "tbv-label";
+  qualLbl.textContent = "输出像素";
+  const qualHint = document.createElement("span");
+  qualHint.className = "tbv-sub-hint";
+  qualHint.textContent = "32倍对齐";
+  qualHead.appendChild(qualLbl);
+  qualHead.appendChild(qualHint);
+  qualCard.appendChild(qualHead);
+
+  const qualBar = document.createElement("div");
+  qualBar.className = "tbv-seg-bar";
+  const qualBtns = new Map();
+  for (const q of QUALITIES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tbv-seg-item";
+    btn.innerHTML = `<div class="tbv-q-col"><span>${q.title}</span><span class="tbv-q-tag">${q.tag}</span></div>`;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.quality = q.key;
+      renderControls();
+      syncState(true);
+    });
+    qualBar.appendChild(btn);
+    qualBtns.set(q.key, btn);
+  }
+  qualCard.appendChild(qualBar);
+  leftCol.appendChild(qualCard);
+
+  // ===== RIGHT COLUMN: Video Stage & Actions =====
+  const rightHead = document.createElement("div");
+  rightHead.className = "tbv-right-head";
+  const rightLbl = document.createElement("span");
+  rightLbl.className = "tbv-label";
+  rightLbl.textContent = "成片预览";
+  const specPill = document.createElement("span");
+  specPill.className = "tbv-spec-pill";
+  rightHead.appendChild(rightLbl);
+  rightHead.appendChild(specPill);
+  rightCol.appendChild(rightHead);
+
+  const stage = document.createElement("div");
+  stage.className = "tbv-stage";
+  rightCol.appendChild(stage);
+
+  const downloadVideo = () => {
+    const url = buildViewUrl(state.last_video);
+    if (!url) return;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = state.last_video.filename || "turbulab_video.mp4";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  // Right-click context menu on video/GIF preview (bypasses ComfyUI node menu)
+  const handleStageContextMenu = (e) => {
+    const vidUrl = buildViewUrl(state.last_video);
+    if (!vidUrl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const absUrl = new URL(vidUrl, window.location.origin).href;
+    showVideoContextMenu(e.clientX, e.clientY, state.theme, [
+      {
+        label: "复制当前帧成图",
+        kbd: "PNG",
+        action: async () => {
+          try {
+            await copyVideoFrameToClipboard(currentMediaEl);
+            showToast("已复制当前帧到剪贴板");
+          } catch (err) {
+            console.error("[TURBULAB 视频工作台] Copy frame failed:", err);
+            showToast("复制当前帧失败");
+          }
+        },
+      },
+      {
+        label: "复制成片链接",
+        kbd: "URL",
+        action: async () => {
+          try {
+            await copyTextToClipboard(absUrl);
+            showToast("已复制成片链接");
+          } catch (_) {
+            showToast("复制链接失败");
+          }
+        },
+      },
+      {
+        label: "下载成片",
+        action: () => downloadVideo(),
+      },
+      {
+        label: "新标签页打开",
+        action: () => window.open(vidUrl, "_blank", "noopener"),
+      },
+    ]);
+  };
+  stage.addEventListener("contextmenu", handleStageContextMenu);
+  stage.addEventListener("mousedown", (e) => {
+    if (e.button === 2) e.stopPropagation();
+  });
+
+  const resultBar = document.createElement("div");
+  resultBar.className = "tbv-result-bar";
+  const fileInfo = document.createElement("div");
+  fileInfo.className = "tbv-file-info";
+  fileInfo.textContent = "尚未生成视频 · 右键成片可复制或下载";
+
+  const resultActions = document.createElement("div");
+  resultActions.className = "tbv-result-actions";
+
+  const copyFrameBtn = document.createElement("button");
+  copyFrameBtn.type = "button";
+  copyFrameBtn.className = "tbv-action-btn";
+  copyFrameBtn.textContent = "复制当前帧";
+  copyFrameBtn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    try {
+      await copyVideoFrameToClipboard(currentMediaEl);
+      showToast("已复制当前帧到剪贴板");
+    } catch (_) {
+      showToast("复制当前帧失败");
+    }
+  });
+
+  const dlBtn = document.createElement("button");
+  dlBtn.type = "button";
+  dlBtn.className = "tbv-action-btn primary";
+  dlBtn.textContent = "下载成片";
+  dlBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    downloadVideo();
+  });
+
+  resultActions.appendChild(copyFrameBtn);
+  resultActions.appendChild(dlBtn);
+  resultBar.appendChild(fileInfo);
+  resultBar.appendChild(resultActions);
+  rightCol.appendChild(resultBar);
+
+  // ===== BOTTOM SEGMENTED PROGRESS BAR (Ref Image 4) =====
+  const progDock = document.createElement("div");
+  progDock.className = "tbv-prog-dock";
+  const progHead = document.createElement("div");
+  progHead.className = "tbv-prog-head";
+  const progLeft = document.createElement("div");
+  progLeft.className = "tbv-prog-left";
+  const progPct = document.createElement("span");
+  progPct.className = "tbv-prog-pct";
+  progPct.textContent = "0%";
+  const progPill = document.createElement("span");
+  progPill.className = "tbv-prog-pill";
+  progPill.innerHTML = `<span class="tbv-prog-pill-dot"></span><span class="tbv-prog-pill-txt">IDLE</span>`;
+  const progPillTxt = progPill.querySelector(".tbv-prog-pill-txt");
+  const progStatus = document.createElement("span");
+  progStatus.className = "tbv-prog-status";
+  progStatus.textContent = "就绪";
+  progLeft.appendChild(progPct);
+  progLeft.appendChild(progPill);
+  progLeft.appendChild(progStatus);
+
+  const progHint = document.createElement("span");
+  progHint.className = "tbv-prog-hint";
+  progHint.textContent = "右键成片可复制当前帧或链接";
+
+  progHead.appendChild(progLeft);
+  progHead.appendChild(progHint);
+
+  const progBars = document.createElement("div");
+  progBars.className = "tbv-prog-bars";
+  const segEls = [];
+  for (let i = 0; i < PROGRESS_SEGMENTS; i++) {
+    const seg = document.createElement("span");
+    seg.className = "tbv-prog-seg";
+    progBars.appendChild(seg);
+    segEls.push(seg);
+  }
+  progDock.appendChild(progHead);
+  progDock.appendChild(progBars);
+  studio.appendChild(progDock);
+
+  const applyProgress = (p) => {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(p.percent) || 0)));
+    progPct.textContent = `${pct}%`;
+    progPillTxt.textContent = p.running ? (p.max > 0 ? `${p.value}/${p.max}` : "RUN") : (pct === 100 ? "DONE" : "IDLE");
+    progStatus.textContent = p.label || (p.running ? "生成中" : "就绪");
+    startBtn.classList.toggle("running", !!p.running);
+    const litCount = Math.round((pct / 100) * PROGRESS_SEGMENTS);
+    for (let i = 0; i < PROGRESS_SEGMENTS; i++) {
+      segEls[i].classList.toggle("filled", i < litCount);
+    }
+  };
+  applyProgress(sharedVideoProgress);
+
+  // ===== RENDER FUNCTIONS =====
+  const renderImages = () => {
     imgGrid.innerHTML = "";
+    imgGrid.classList.toggle("compact", state.images.length >= 3);
+
     state.images.forEach((item, idx) => {
-      const card = document.createElement("div");
-      card.className = `tb-vcard${item.enabled ? "" : " disabled"}`;
-      card.innerHTML = `<img src="${inputImageUrl(item.name)}" alt="图${idx + 1}" /><div class="tb-vmask">松手替换图${idx + 1}</div><span class="tb-vtag">图${idx + 1}</span>`;
-      const act = document.createElement("div");
-      act.className = "tb-vact";
+      const slot = document.createElement("div");
+      slot.className = "tbv-slot has-img" + (item.enabled === false ? " disabled" : "");
 
-      const tBtn = document.createElement("button");
-      tBtn.type = "button";
-      tBtn.className = `tb-vbtn${item.enabled ? "" : " off"}`;
-      tBtn.textContent = item.enabled ? "●" : "○";
-      tBtn.title = item.enabled ? "点击隐藏/关闭此图" : "点击启用此图";
-      tBtn.addEventListener("click", (e) => { e.stopPropagation(); item.enabled = !item.enabled; syncState(); renderImages(); });
-
-      const dBtn = document.createElement("button");
-      dBtn.type = "button";
-      dBtn.className = "tb-vbtn";
-      dBtn.textContent = "×";
-      dBtn.addEventListener("click", (e) => { e.stopPropagation(); state.images.splice(idx, 1); syncState(); renderAll(); });
-
-      act.appendChild(tBtn);
-      act.appendChild(dBtn);
-      card.appendChild(act);
-
-      card.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); card.classList.add("replace-hover"); });
-      card.addEventListener("dragleave", (e) => { e.stopPropagation(); card.classList.remove("replace-hover"); });
-      card.addEventListener("drop", async (e) => {
-        e.preventDefault();
+      const img = document.createElement("img");
+      img.src = buildInputImgUrl(item.name);
+      img.title = "点击替换参考图";
+      img.addEventListener("click", (e) => {
         e.stopPropagation();
-        card.classList.remove("replace-hover");
-        await ingestFiles(await extractDroppedFiles(e.dataTransfer), idx);
+        replaceTargetIndex = idx;
+        fileInput.multiple = false;
+        fileInput.click();
       });
-      card.addEventListener("dblclick", () => { replaceIdx = idx; fileInput.multiple = false; fileInput.click(); });
-      imgGrid.appendChild(card);
+
+      const badge = document.createElement("span");
+      badge.className = "tbv-slot-badge";
+      badge.textContent = `图${idx + 1}`;
+
+      const tools = document.createElement("div");
+      tools.className = "tbv-slot-tools";
+
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = "tbv-icon-btn" + (item.enabled === false ? " off" : "");
+      toggleBtn.title = item.enabled === false ? "启用此参考图" : "暂时禁用此参考图";
+      toggleBtn.textContent = item.enabled === false ? "○" : "●";
+      toggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.images[idx].enabled = item.enabled === false;
+        syncState(false);
+        renderAll();
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "tbv-icon-btn";
+      delBtn.title = "移除图片";
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.images.splice(idx, 1);
+        syncState(false);
+        renderAll();
+      });
+
+      tools.appendChild(toggleBtn);
+      tools.appendChild(delBtn);
+      slot.appendChild(img);
+      slot.appendChild(badge);
+      slot.appendChild(tools);
+      imgGrid.appendChild(slot);
     });
 
     if (state.images.length < 6) {
-      const drop = document.createElement("div");
-      drop.className = `tb-vdrop${state.images.length === 0 ? " wide" : ""}`;
-      drop.innerHTML = `<span style="font-size:22px;line-height:1;">+</span><span>${state.images.length === 0 ? "点击或拖入参考图（1图生视频 / 2图首尾帧 / 最多6图）" : "添加图片"}</span>`;
-      drop.addEventListener("click", () => { replaceIdx = -1; fileInput.multiple = true; fileInput.click(); });
-      drop.addEventListener("dragover", (e) => { e.preventDefault(); e.stopPropagation(); drop.classList.add("dragover"); });
-      drop.addEventListener("dragleave", (e) => { e.stopPropagation(); drop.classList.remove("dragover"); });
-      drop.addEventListener("drop", async (e) => {
-        e.preventDefault();
+      const addSlot = document.createElement("div");
+      addSlot.className = "tbv-slot tbv-add-slot";
+      addSlot.innerHTML = `<span class="tbv-add-plus">+</span><span>添加参考图</span>`;
+      addSlot.addEventListener("click", (e) => {
         e.stopPropagation();
-        drop.classList.remove("dragover");
-        await ingestFiles(await extractDroppedFiles(e.dataTransfer), -1);
+        replaceTargetIndex = -1;
+        fileInput.multiple = true;
+        fileInput.click();
       });
-      imgGrid.appendChild(drop);
+      addSlot.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        addSlot.classList.add("dragover");
+      });
+      addSlot.addEventListener("dragleave", () => addSlot.classList.remove("dragover"));
+      addSlot.addEventListener("drop", (e) => {
+        e.preventDefault();
+        addSlot.classList.remove("dragover");
+        ingestFiles(e.dataTransfer?.files, -1);
+      });
+      imgGrid.appendChild(addSlot);
     }
-  }
-
-  // 2. Prompt
-  const pSec = document.createElement("div");
-  const pHead = document.createElement("div");
-  pHead.className = "tb-vh";
-  pHead.innerHTML = `<span>视频提示词</span>`;
-  const clearBtn = document.createElement("button");
-  clearBtn.type = "button";
-  clearBtn.className = "tb-vlink";
-  clearBtn.textContent = "清空";
-  pHead.appendChild(clearBtn);
-  const pArea = document.createElement("textarea");
-  pArea.className = "tb-vprompt";
-  pArea.placeholder = "输入运镜、主体动作与光影提示词...";
-  pArea.addEventListener("input", () => { state.prompt = pArea.value; syncState(); });
-  clearBtn.addEventListener("click", () => { state.prompt = ""; pArea.value = ""; syncState(); });
-  pSec.appendChild(pHead);
-  pSec.appendChild(pArea);
-  left.appendChild(pSec);
-
-  // 3. Duration (Seconds: 3s - 15s)
-  const sBox = document.createElement("div");
-  sBox.className = "tb-vslider";
-  sBox.innerHTML = `
-    <div class="tb-vh" style="margin-bottom:8px;">
-      <span>视频时长</span>
-      <span class="tb-vn" data-role="secval" style="color:#111214;font-weight:600;">5 秒</span>
-    </div>
-    <div class="tb-vtrack-wrap" data-role="strack">
-      <div class="tb-vgroove"><div class="tb-vfill" data-role="sfill"></div></div>
-      <div class="tb-vknob" data-role="sknob"><svg viewBox="0 0 24 24"><path d="M4 5h16v4H14v10h-4V9H4V5z"/></svg></div>
-    </div>
-    <div class="tb-sec-pills" data-role="spills"></div>
-  `;
-  left.appendChild(sBox);
-
-  const sTrack = sBox.querySelector('[data-role="strack"]');
-  const sFill = sBox.querySelector('[data-role="sfill"]');
-  const sKnob = sBox.querySelector('[data-role="sknob"]');
-  const sVal = sBox.querySelector('[data-role="secval"]');
-  const sPills = sBox.querySelector('[data-role="spills"]');
-
-  function renderSeconds() {
-    const sec = Math.max(3, Math.min(15, Math.round(state.seconds)));
-    const ratio = (sec - 3) / 12;
-    sVal.textContent = `${sec} 秒`;
-    sKnob.style.left = `calc(14px + (100% - 28px) * ${ratio})`;
-    sFill.style.width = ratio <= 0.01 ? "0px" : `calc(14px + (100% - 28px) * ${ratio})`;
-
-    sPills.innerHTML = "";
-    [
-      { s: 5, label: "5s" },
-      { s: 8, label: "8s", sub: "8G" },
-      { s: 10, label: "10s" },
-      { s: 15, label: "15s", sub: "12G+" },
-    ].forEach((p) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = `tb-vpill${sec === p.s ? " active" : ""}`;
-      b.innerHTML = `<span>${p.label}</span>${p.sub ? `<span class="tb-vpill-sub">${p.sub}</span>` : ""}`;
-      b.addEventListener("click", () => { state.seconds = p.s; syncState(); renderSeconds(); });
-      sPills.appendChild(b);
-    });
-  }
-
-  let secDrag = false;
-  const updateSec = (cx) => {
-    const r = sTrack.getBoundingClientRect();
-    const t = Math.max(0, Math.min(1, (cx - r.left - 14) / Math.max(20, r.width - 28)));
-    state.seconds = Math.round(3 + t * 12);
-    syncState();
-    renderSeconds();
   };
-  sTrack.addEventListener("pointerdown", (e) => { secDrag = true; sTrack.setPointerCapture(e.pointerId); updateSec(e.clientX); });
-  sTrack.addEventListener("pointermove", (e) => { if (secDrag) updateSec(e.clientX); });
-  sTrack.addEventListener("pointerup", (e) => { secDrag = false; try { sTrack.releasePointerCapture(e.pointerId); } catch (_) {} });
 
-  // 4. Aspect Ratio + P-tier Quality
-  const rSec = document.createElement("div");
-  const rHead = document.createElement("div");
-  rHead.className = "tb-vh";
-  const whNote = document.createElement("span");
-  whNote.className = "tb-vn";
-  rHead.innerHTML = `<span>画面比例 & 清晰度</span>`;
-  rHead.appendChild(whNote);
-  const ratioRow = document.createElement("div");
-  ratioRow.className = "tb-vrow5";
-  const qualRow = document.createElement("div");
-  qualRow.className = "tb-vrow4";
-  qualRow.style.marginTop = "7px";
-  rSec.appendChild(rHead);
-  rSec.appendChild(ratioRow);
-  rSec.appendChild(qualRow);
-  left.appendChild(rSec);
-
-  function renderRatioQuality() {
-    const [w, h] = computeWH(state.ratio, state.quality);
-    whNote.textContent = `${state.quality} · ${w}×${h}`;
-
-    ratioRow.innerHTML = "";
-    RATIOS.forEach((r) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = `tb-vpill${state.ratio === r ? " active" : ""}`;
-      b.textContent = r;
-      b.addEventListener("click", () => { state.ratio = r; syncState(); renderRatioQuality(); });
-      ratioRow.appendChild(b);
-    });
-
-    qualRow.innerHTML = "";
-    QUALITIES.forEach((q) => {
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = `tb-vpill${state.quality === q.key ? " active" : ""}`;
-      b.innerHTML = `<span>${q.title}</span><span class="tb-vpill-sub">${q.tag}</span>`;
-      b.addEventListener("click", () => { state.quality = q.key; syncState(); renderRatioQuality(); });
-      qualRow.appendChild(b);
-    });
-  }
-
-  // ===== RIGHT COLUMN: Video Preview Player + Download =====
-  const vHead = document.createElement("div");
-  vHead.className = "tb-vh";
-  vHead.innerHTML = `<span>视频预览</span><span class="tb-vn">自动捕获最新成片</span>`;
-  right.appendChild(vHead);
-
-  const vStage = document.createElement("div");
-  vStage.className = "tb-vstage";
-  right.appendChild(vStage);
-
-  const vFoot = document.createElement("div");
-  vFoot.className = "tb-vfoot";
-  const vInfo = document.createElement("span");
-  vInfo.className = "tb-vinfo";
-  vInfo.textContent = "等待生成视频...";
-  const vDl = document.createElement("button");
-  vDl.type = "button";
-  vDl.className = "tb-vdl";
-  vDl.textContent = "下载视频";
-  vDl.disabled = true;
-  vFoot.appendChild(vInfo);
-  vFoot.appendChild(vDl);
-  right.appendChild(vFoot);
-
-  vDl.addEventListener("click", () => {
-    if (!state.last_video?.filename) return;
-    const a = document.createElement("a");
-    a.href = outputMediaUrl(state.last_video);
-    a.download = state.last_video.filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  });
-
-  function renderVideo() {
-    const url = outputMediaUrl(state.last_video);
-    vStage.innerHTML = "";
-    if (!url) {
-      vStage.innerHTML = `<div class="tb-vempty">点击运行队列后<br/>生成的视频将自动在此循环播放</div>`;
-      vInfo.textContent = "等待生成视频...";
-      vDl.disabled = true;
+  const renderFileInfoText = () => {
+    if (!state.last_video?.filename) {
+      fileInfo.textContent = "尚未生成视频 · 右键成片可复制或下载";
       return;
     }
-    vInfo.textContent = `已保存: ${state.last_video.filename}`;
-    vDl.disabled = false;
-    if (/\.gif$/i.test(state.last_video.filename)) {
-      vStage.innerHTML = `<img src="${url}" style="width:100%;height:100%;object-fit:contain;" />`;
-    } else {
-      const vid = document.createElement("video");
-      vid.src = url;
-      vid.controls = true;
-      vid.autoplay = true;
-      vid.loop = true;
-      vid.muted = true;
-      vid.playsInline = true;
-      vStage.appendChild(vid);
+    const dimTag = decodedDims ? ` · 实测 ${decodedDims[0]}×${decodedDims[1]}` : "";
+    fileInfo.textContent = `已保存: ${state.last_video.filename}${dimTag}`;
+  };
+
+  const renderControls = () => {
+    for (const [key, btn] of ratioBtns.entries()) {
+      btn.classList.toggle("active", key === state.ratio);
     }
-  }
+    for (const [key, btn] of qualBtns.entries()) {
+      btn.classList.toggle("active", key === state.quality);
+    }
+    const [w, h] = computeWH(state.ratio, state.quality);
+    ratioDimHint.textContent = `${w} × ${h}`;
+    specPill.textContent = `${state.ratio} · ${state.quality.toUpperCase()} (${w}×${h})`;
+  };
 
-  function resizeNode() {
-    const rows = state.images.length >= 3 ? 2 : 1;
-    const domH = rows === 2 ? 640 : 525;
-    domWidget.computeSize = () => [960, domH];
-    node.setSize([980, domH + 22]);
-  }
+  const renderVideo = () => {
+    const vidUrl = buildViewUrl(state.last_video);
+    copyFrameBtn.disabled = !vidUrl;
+    dlBtn.disabled = !vidUrl;
+    renderFileInfoText();
 
-  function renderAll() {
-    cloakVideoNode(node);
-    pArea.value = state.prompt;
+    if (!vidUrl) {
+      currentMediaEl = null;
+      stage.innerHTML = `
+        <div class="tbv-empty-stage">
+          <svg viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><polygon points="10 9 15.5 12 10 15 10 9"/></svg>
+          <div>上传参考图并输入提示词后，点击右上角 START 运行</div>
+        </div>
+      `;
+      return;
+    }
+
+    const isGif = /\.gif$/i.test(state.last_video.filename || "");
+    stage.innerHTML = "";
+    decodedDims = null;
+
+    if (isGif) {
+      const img = document.createElement("img");
+      img.className = "tbv-gif";
+      img.src = vidUrl;
+      img.crossOrigin = "anonymous";
+      img.addEventListener("load", () => {
+        if (img.naturalWidth && img.naturalHeight) {
+          decodedDims = [img.naturalWidth, img.naturalHeight];
+          renderFileInfoText();
+        }
+      });
+      img.addEventListener("contextmenu", handleStageContextMenu);
+      currentMediaEl = img;
+      stage.appendChild(img);
+    } else {
+      const video = document.createElement("video");
+      video.className = "tbv-video";
+      video.src = vidUrl;
+      video.controls = true;
+      video.loop = true;
+      video.autoplay = true;
+      video.muted = true;
+      video.playsInline = true;
+      video.crossOrigin = "anonymous";
+      video.addEventListener("loadedmetadata", () => {
+        if (video.videoWidth && video.videoHeight) {
+          decodedDims = [video.videoWidth, video.videoHeight];
+          renderFileInfoText();
+        }
+      });
+      video.addEventListener("contextmenu", handleStageContextMenu);
+      currentMediaEl = video;
+      stage.appendChild(video);
+    }
+  };
+
+  const renderAll = () => {
+    syncThemeUI();
+    promptArea.value = state.prompt;
+    batchInput.value = String(state.batch_count);
     renderImages();
-    renderSeconds();
-    renderRatioQuality();
-    renderVideo();
-    resizeNode();
-  }
-
-  const domWidget = node.addDOMWidget("turbulab_video_ui", "div", root, { serialize: false, hideOnZoom: false });
-
-  const onVideoReady = (info) => {
-    state.last_video = info;
-    syncState();
+    renderControls();
     renderVideo();
   };
-  activeVideoUpdaters.add(onVideoReady);
 
-  const origRem = node.onRemoved;
-  node.onRemoved = function () {
-    activeVideoUpdaters.delete(onVideoReady);
-    if (origRem) origRem.apply(this, arguments);
-  };
-
-  node._tbVideoReload = () => { loadFromWidget(); renderAll(); };
-  node.title = "TURBULAB 视频工作台";
   renderAll();
-  syncState();
+  syncState(true);
+
+  const onVideoResult = (stamped) => {
+    state.last_video = stamped;
+    syncState(false);
+    renderVideo();
+  };
+  const onGlobalTheme = (ev) => {
+    const next = ev?.detail?.theme;
+    if ((next === "dark" || next === "light") && state.theme !== next) {
+      state.theme = next;
+      syncThemeUI();
+      syncState(false);
+    }
+  };
+
+  activeVideoUpdaters.add(onVideoResult);
+  activeVideoProgressListeners.add(applyProgress);
+  window.addEventListener(THEME_EVENT_NAME, onGlobalTheme);
+
+  const domWidget = node.addDOMWidget("turbulab_video_workbench_ui", "custom", studio, {
+    serialize: false,
+    hideOnZoom: false,
+  });
+  domWidget.computeSize = () => [960, 720];
+
+  node.size = [980, 762];
+  node.resizable = false;
+
+  const origOnConfigure = node.onConfigure;
+  node.onConfigure = function (...args) {
+    origOnConfigure?.apply(this, args);
+    loadFromWidget();
+    renderAll();
+    syncState(true);
+  };
+
+  const origOnRemoved = node.onRemoved;
+  node.onRemoved = function (...args) {
+    activeVideoUpdaters.delete(onVideoResult);
+    activeVideoProgressListeners.delete(applyProgress);
+    window.removeEventListener(THEME_EVENT_NAME, onGlobalTheme);
+    if (this.id != null) mountedVideoNodes.delete(String(this.id));
+    origOnRemoved?.apply(this, args);
+  };
 }
 
 app.registerExtension({
-  name: "TURBULAB.VideoWorkbench",
+  name: "Turbulab.VideoWorkbench.UI",
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== "TurbulabVideoWorkbench") return;
     const origCreated = nodeType.prototype.onNodeCreated;
-    nodeType.prototype.onNodeCreated = function () {
-      const r = origCreated ? origCreated.apply(this, arguments) : undefined;
-      if (!this._tbVidMounted) { this._tbVidMounted = true; mountVideoWorkbench(this); }
-      return r;
-    };
-    const origCfg = nodeType.prototype.onConfigure;
-    nodeType.prototype.onConfigure = function (info) {
-      const r = origCfg ? origCfg.apply(this, arguments) : undefined;
-      if (this._tbVideoReload) this._tbVideoReload();
-      else if (!this._tbVidMounted) { this._tbVidMounted = true; mountVideoWorkbench(this); }
-      return r;
+    nodeType.prototype.onNodeCreated = function (...args) {
+      origCreated?.apply(this, args);
+      mountVideoWorkbenchUI(this);
     };
   },
 });
