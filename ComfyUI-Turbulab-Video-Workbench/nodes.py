@@ -1,9 +1,8 @@
 """
-TURBULAB Video Workbench Nodes for ComfyUI
+TURBULAB Video Workbench Nodes for ComfyUI (v2.0)
 Nodes:
-  1. TurbulabVideoWorkbench         - Front pure-white single-card video studio (1 invisible TURBULAB_VIDEO_PIPE output)
-  2. TurbulabVideoWorkbenchUnpack   - Backend unpacker -> image_1..image_6, prompt, seconds(FLOAT), width(INT), height(INT)
-  3. TurbulabVideoWorkbenchReceiver - Backend receiver -> accepts IMAGE frames or filename, pushes live video preview to Workbench UI
+  1. TurbulabVideoWorkbench       - Front pure-white single-card video studio (1 invisible TURBULAB_VIDEO_PIPE output)
+  2. TurbulabVideoWorkbenchUnpack - Backend unpacker -> image_1..image_6, prompt, seconds(FLOAT), width(INT), height(INT)
 """
 
 import hashlib
@@ -16,16 +15,11 @@ from PIL import Image, ImageOps
 
 import folder_paths
 
-try:
-    from server import PromptServer
-except Exception:
-    PromptServer = None
-
 # Exact P-tier short-side pixel targets aligned to multiples of 32
 P_SHORT_SIDE = {
     "480p": 480,
     "540p": 544,
-    "720p": 704,
+    "720p": 736,
     "1080p": 1088,
 }
 
@@ -51,19 +45,20 @@ DEFAULT_STATE = json.dumps(
 
 
 def _align32(v: float) -> int:
-    return max(64, int(round(v / 32.0)) * 32)
+    # Half-up rounding so Python and JavaScript Math.floor(v / 32 + 0.5) * 32 match 100% identically
+    return max(64, int(float(v) / 32.0 + 0.5) * 32)
 
 
 def _compute_wh(ratio_key: str, quality_key: str):
-    rw, rh = ASPECT_RATIOS.get(str(ratio_key or "3:4"), (3, 4))
-    short_side = P_SHORT_SIDE.get(str(quality_key or "480p").lower(), 480)
+    rw, rh = ASPECT_RATIOS.get(str(ratio_key or "3:4").strip(), (3, 4))
+    short_side = P_SHORT_SIDE.get(str(quality_key or "480p").strip().lower(), 480)
     if rw <= rh:
         w = _align32(short_side)
         h = _align32(short_side * (rh / rw))
     else:
         h = _align32(short_side)
         w = _align32(short_side * (rw / rh))
-    return w, h
+    return int(w), int(h)
 
 
 def _clamp_seconds(v) -> float:
@@ -72,6 +67,30 @@ def _clamp_seconds(v) -> float:
     except (TypeError, ValueError):
         return 5.0
     return round(max(1.0, min(20.0, s)), 1)
+
+
+def _compute_video_signature(data: dict) -> str:
+    m = hashlib.sha256()
+    ratio = str(data.get("ratio", "3:4") or "3:4").strip()
+    quality = str(data.get("quality", "480p") or "480p").strip().lower()
+    w, h = _compute_wh(ratio, quality)
+    clean = {
+        "images": (data.get("images", []) if isinstance(data.get("images"), list) else [])[:6],
+        "prompt": str(data.get("prompt", "") or ""),
+        "seconds": _clamp_seconds(data.get("seconds", 5.0)),
+        "ratio": ratio,
+        "quality": quality,
+        "width": w,
+        "height": h,
+    }
+    m.update(json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    for item in clean["images"]:
+        if isinstance(item, dict) and item.get("enabled", True):
+            fname = item.get("name", "")
+            if fname and folder_paths.exists_annotated_filepath(fname):
+                p = folder_paths.get_annotated_filepath(fname)
+                m.update(str(os.path.getmtime(p)).encode("utf-8"))
+    return m.hexdigest()
 
 
 def _load_comfy_image(filename: str):
@@ -113,30 +132,17 @@ class TurbulabVideoWorkbench:
 
     @classmethod
     def IS_CHANGED(cls, state_json: str):
-        m = hashlib.sha256()
         try:
             data = json.loads(state_json or "{}")
-            clean = {
-                "images": data.get("images", [])[:6],
-                "prompt": data.get("prompt", ""),
-                "seconds": data.get("seconds", 5.0),
-                "ratio": data.get("ratio", "3:4"),
-                "quality": data.get("quality", "480p"),
-            }
-            m.update(json.dumps(clean, sort_keys=True, ensure_ascii=False).encode("utf-8"))
-            for item in clean["images"]:
-                if isinstance(item, dict) and item.get("enabled", True):
-                    fname = item.get("name", "")
-                    if fname and folder_paths.exists_annotated_filepath(fname):
-                        p = folder_paths.get_annotated_filepath(fname)
-                        m.update(str(os.path.getmtime(p)).encode("utf-8"))
+            return _compute_video_signature(data if isinstance(data, dict) else {})
         except Exception:
-            m.update((state_json or "").encode("utf-8"))
-        return m.hexdigest()
+            return hashlib.sha256((state_json or "").encode("utf-8")).hexdigest()
 
     def run(self, state_json: str):
         try:
             data = json.loads(state_json or "{}")
+            if not isinstance(data, dict):
+                data = {}
         except Exception:
             data = {}
 
@@ -155,14 +161,19 @@ class TurbulabVideoWorkbench:
 
         prompt = str(data.get("prompt", "") or "")
         seconds = _clamp_seconds(data.get("seconds", 5.0))
-        width, height = _compute_wh(data.get("ratio", "3:4"), data.get("quality", "480p"))
+        ratio = str(data.get("ratio", "3:4") or "3:4").strip()
+        quality = str(data.get("quality", "480p") or "480p").strip().lower()
+        width, height = _compute_wh(ratio, quality)
 
         pipe = {
             "images": out_images,
             "prompt": prompt,
             "seconds": seconds,
+            "ratio": ratio,
+            "quality": quality,
             "width": width,
             "height": height,
+            "pipe_hash": _compute_video_signature(data),
         }
         return (pipe,)
 
@@ -204,6 +215,12 @@ class TurbulabVideoWorkbenchUnpack:
     )
     FUNCTION = "unpack"
     CATEGORY = "TURBULAB"
+
+    @classmethod
+    def IS_CHANGED(cls, pipe):
+        if isinstance(pipe, dict) and pipe.get("pipe_hash"):
+            return str(pipe["pipe_hash"])
+        return float("nan")
 
     def unpack(self, pipe):
         imgs = (pipe or {}).get("images", [None] * 6)
